@@ -292,8 +292,10 @@ input[type='checkbox'] {
 .app {
   display: grid;
   /* 侧栏宽度由渲染进程写到 --sidebar-width（可拖动调整，默认 300px），
-     中间 6px 是拖拽手柄列，右侧工作区自适应剩余宽度 */
+     中间 6px 是拖拽手柄列，右侧工作区自适应剩余宽度；
+     第二行是底部状态栏，横跨所有列 */
   grid-template-columns: var(--sidebar-width, 300px) 6px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
   height: 100%;
 }
 
@@ -761,12 +763,115 @@ body.resizing {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
+  /* 终端画布按整行计算高度，裁掉可能溢出的最后一像素，避免文字压到底部状态栏上 */
+  overflow: hidden;
+}
+
+/* ===== 底部状态栏：当前会话所连远端服务器的资源占用 ===== */
+
+.server-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.server-bar-hint {
+  color: var(--text-faint);
+}
+
+.server-bar-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* 在线状态点：未取到数据时是灰点，取到数据后转绿 */
+.server-bar-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--text-faint);
+}
+
+.server-bar-dot.up {
+  background: var(--success);
+}
+
+.server-bar-dot.down {
+  background: var(--danger);
+}
+
+.server-bar-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* 数值用等宽字体，刷新时数字宽度变化不会带动整条状态栏抖动 */
+.server-bar-item b {
+  font-family: var(--font-mono, ui-monospace, 'Cascadia Mono', Consolas, monospace);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.server-bar-item em {
+  font-style: normal;
+  color: var(--text-faint);
+}
+
+.server-bar-item.warn b,
+.server-bar-item.warn em {
+  color: var(--warning);
+}
+
+.server-bar-item.danger b,
+.server-bar-item.danger em {
+  color: var(--danger);
+}
+
+.server-bar-spacer {
+  flex: 1 1 auto;
+}
+
+.server-bar-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
 }
 
 .terminal-host {
   position: absolute;
   inset: 0;
   padding: 10px 12px;
+  /*
+   * 必须是 content-box：FitAddon 用 getComputedStyle(parent).height 算可用高度，
+   * 而全局是 border-box —— 那样算出来的是「含 10px 上下内边距」的高度，
+   * 画布按行高取整后会比宿主的实际内容区高出最多 20px，窗口变矮时最后一行就被裁掉
+   * （实测 520px 内高时裁 9px，见 scripts/verify-report.md 第十五节）。
+   * 改成 content-box 后 fit 拿到的是真正可用的内容高度，画布不再溢出。
+   */
+  box-sizing: content-box;
 }
 
 .terminal-host.hidden {
