@@ -31,14 +31,19 @@
  *      断言 SSH 测试服务端收到的字节与终端回显一致（用户报的「空格打不出来」正在这个盲区）；
  *      CDP Input.dispatchDragEvent 拖拽注入触发同名冲突，「文件已存在」弹窗的取消 / 覆盖 /
  *      备份后上传三条真实点击路径，并对远端内容与「原名.日期」备份命名取证
+ *  15. 本轮（task-29）底部服务器状态栏 + 终端末行裁切回归（见 12.19）：
+ *     测试服务端补 exec 处理器返回固定 Linux /proc 文本，断言状态栏的 CPU / 内存 / 磁盘 / 负载
+ *     与注入文本一致、按 5 秒轮询刷新、切到 SFTP 或关闭终端后回到「未连接会话」占位、
+ *     exec 失败时显示中文化简短提示（不含 Error invoking remote method）且主机名前是红点；
+ *     并回归用户最初的抱怨——终端画布高度不得超过 .panes 可用高度，最后一行不得被裁
  *
  * 注意：脚本优先使用 dist/win-unpacked 下的打包产物，若该产物早于本轮源码改动，
  * 新增用例会因为跑的是旧代码而失败；验证新代码前请先把 dist 目录改名让脚本回退到 out/ 开发态。
  * 另外，被 Windows 沙箱打标过的工作区里 node_modules/electron/dist/electron.exe 带 Low Mandatory Level
- * 标签，开发态 Electron 会在加载应用前以 0x80000003 退出；此时可用环境变量 E2E_ELECTRON_BIN
- * 指向一份复制到 %TEMP%（Medium 完整性）的 electron 目录，例如：
- *   robocopy node_modules\electron\dist %TEMP%\e2e-electron-dist /E
- *   $env:E2E_ELECTRON_BIN="$env:TEMP\e2e-electron-dist\electron.exe"
+ * 标签，开发态 Electron 会在加载应用前以 0x80000003 退出。脚本已内置处置（scripts/electron-dist.cjs）：
+ * 未提供可用的 E2E_ELECTRON_BIN 时会把整个 electron dist 目录复制到 %TEMP% 并执行
+ * `icacls "<目录>" /setintegritylevel Medium /T /C`。注意必须复制**整个目录**，
+ * 只复制 electron.exe 会以 `Invalid file descriptor to ICU data` 退出（缺 icudtl.dat 与 *.pak 资源）。
  */
 const { Server, Client, utils } = require('ssh2')
 const { spawn, spawnSync } = require('child_process')
@@ -47,6 +52,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { generateHostKey } = require('./host-key.cjs')
+const { ensureElectronDist } = require('./electron-dist.cjs')
 
 const PROJECT_ROOT = path.resolve(__dirname, '..')
 const SSH_PORT = 2222
@@ -179,6 +185,24 @@ const shellObserved = { chunks: [] }
  */
 function shellReceived() {
   return Buffer.concat(shellObserved.chunks)
+}
+
+/**
+ * 等待 shell 通道在 from 之后至少再收到 expected 个字节。
+ * 按键字节要经「xterm → IPC → 主进程 → SSH」两跳才回到本进程，直接读会与数据到达抢跑；
+ * 键盘用例改用有界等待把字节收齐再断言（断言内容与强度不变：字节不对或真丢失依然失败）。
+ * @param {number} from 起始偏移（读取前的累计字节数）
+ * @param {number} expected 期望新增的字节数
+ * @param {number} timeout 超时毫秒数
+ * @returns {Promise<boolean>} 是否在超时前收齐
+ */
+async function waitForShellBytes(from, expected, timeout = 3000) {
+  const start = Date.now()
+  while (Date.now() - start < timeout) {
+    if (shellReceived().length - from >= expected) return true
+    await sleep(50)
+  }
+  return false
 }
 
 /**
@@ -424,6 +448,58 @@ function fingerprintOf(privateKey) {
 const activeClients = new Set()
 
 /**
+ * 状态栏采样用例的 exec 夹具。
+ * 状态栏每轮只发起一次 exec，因此用「输出队列」精确控制第 N 次采样看到什么文本：
+ * 队列多于一项时取队首并前移，只剩一项时一直沿用，便于断言「到点自动刷新」。
+ */
+const execFixture = {
+  /** ok = 按队列返回文本；fail = 不写标准输出且以退出码 1 结束（模拟远端命令不可用） */
+  mode: 'ok',
+  /** 采样文本队列 */
+  outputs: [],
+  /** 每次 exec 收到的完整命令，用于断言采样确实走独立 exec 通道 */
+  commands: []
+}
+
+/**
+ * 重置 exec 夹具，供每个用例按自己的需要重新布置。
+ * @param {{mode?: 'ok'|'fail', outputs?: string[]}} next 新的夹具状态
+ */
+function resetExecFixture(next = {}) {
+  execFixture.mode = next.mode ?? 'ok'
+  execFixture.outputs = next.outputs ? [...next.outputs] : []
+  execFixture.commands = []
+}
+
+/**
+ * 状态栏采样夹具文本 A：与主进程 STATS_COMMAND 的真实输出结构一致
+ * （两条 cpu 行 + MemTotal/MemAvailable + df 数据行 + loadavg）。
+ * 两次 cpu 行的差值刻意取成 total +1000、idle+iowait +833，使用率正好是 16.7%；
+ * 内存 16 GiB 总量 - 4 GiB 可用 = 已用 12 GiB；磁盘 100 GiB 总量 / 50 GiB 已用。
+ */
+const STATS_TEXT_A = [
+  'cpu  100 0 100 700 100 0 0 0 0 0',
+  'cpu  200 0 167 1533 100 0 0 0 0 0',
+  'MemTotal:       16777216 kB',
+  'MemAvailable:    4194304 kB',
+  '/dev/sda1       104857600 52428800  52428800  50% /',
+  '0.52 0.58 0.59 1/234 5678'
+].join('\n')
+
+/**
+ * 状态栏采样夹具文本 B：与 A 的每一项都不同，用来证明状态栏确实在按轮询重新采样。
+ * CPU = 100*(1-575/1000) = 42.5%；内存已用 8 GiB；磁盘已用 75 GiB；负载 1.20/1.10/1.00。
+ */
+const STATS_TEXT_B = [
+  'cpu  100 0 100 700 100 0 0 0 0 0',
+  'cpu  200 0 425 1275 100 0 0 0 0 0',
+  'MemTotal:       16777216 kB',
+  'MemAvailable:    8388608 kB',
+  '/dev/sda1       104857600 78643200  26214400  75% /',
+  '1.20 1.10 1.00 2/345 6789'
+].join('\n')
+
+/**
  * 启动一个本地 SSH 测试服务，充当被测客户端的目标机。
  * @param {string} hostKey 主机私钥，换密钥即可模拟服务器重装
  * @returns {Promise<import('ssh2').Server>} 已监听的服务端
@@ -456,6 +532,24 @@ function startTestServer(hostKey) {
         })
         // SFTP 面板用例需要真实 sftp 子系统
         session.on('sftp', (acceptSftp) => serveSftp(acceptSftp()))
+        // 状态栏用例需要真实 exec 通道：返回夹具文本，并记录收到的命令
+        session.on('exec', (acceptExec, rejectExec, info) => {
+          execFixture.commands.push(info.command)
+          const stream = acceptExec()
+          if (execFixture.mode === 'fail') {
+            // 不写标准输出 + 非零退出码：主进程会报「远端命令没有输出（退出码 1：…）」，
+            // 正好用于验证渲染层的错误中文化
+            stream.stderr.write('E2E-采样不可用')
+            stream.exit(1)
+            stream.end()
+            return
+          }
+          const text =
+            execFixture.outputs.length > 1 ? execFixture.outputs.shift() : execFixture.outputs[0]
+          stream.write(text ? `${text}\n` : '')
+          stream.exit(0)
+          stream.end()
+        })
       })
     })
   })
@@ -1038,10 +1132,9 @@ async function main() {
   // 优先用打包产物验证：它最接近用户双击运行的真实形态
   const packagedExe = path.join(PROJECT_ROOT, 'dist', 'win-unpacked', 'EasySSH.exe')
   const usePackaged = fs.existsSync(packagedExe)
-  // 开发态默认用 node_modules 里的 electron，可用 E2E_ELECTRON_BIN 指向副本
-  // （工作区被沙箱打标时 node_modules/electron/dist/electron.exe 带 Low 完整性标签，无法启动）
-  const devElectron = process.env.E2E_ELECTRON_BIN || require('electron')
-  const command = usePackaged ? packagedExe : devElectron
+  // 开发态用 electron-dist.cjs 准备一份可用的 electron：它会整体复制 dist 目录并重置完整性标签，
+  // 避免「只复制 electron.exe 导致 Invalid file descriptor to ICU data」与 Low 标签两种启动失败
+  const command = usePackaged ? packagedExe : ensureElectronDist().path
   const args = usePackaged
     ? [`--remote-debugging-port=${CDP_PORT}`]
     : ['.', `--remote-debugging-port=${CDP_PORT}`]
@@ -3097,10 +3190,14 @@ async function main() {
     await cdp.evaluate(focusActiveTerminal)
     const bytesBeforeChinese = shellReceived().length
     await cdp.insertText('中文上屏')
+    // Input.insertText 只有一次 CDP 往返，紧接着读服务端字节会与数据到达抢跑（本轮实测 2/7 次误报），
+    // 因此先有界等待字节收齐；断言本体不变，真丢失时等待超时后依然失败。
+    await waitForShellBytes(bytesBeforeChinese, Buffer.byteLength('中文上屏', 'utf8'))
     const chineseText = shellReceived().subarray(bytesBeforeChinese).toString('utf8')
+    const chineseScreen = await cdp.evaluate(`window.__e2eUI.screenText()`)
     assert(
       chineseText === '中文上屏',
-      `中文上屏文本逐字节送达远端且无乱码（收到 ${JSON.stringify(chineseText)}）`
+      `中文上屏文本逐字节送达远端且无乱码（收到 ${JSON.stringify(chineseText)}；屏幕是否已回显=${chineseScreen.includes('中文上屏')}）`
     )
     await waitForCondition(
       cdp,
@@ -3381,6 +3478,264 @@ async function main() {
     )
 
     // -----------------------------------------------------------------------
+    // 12.19 底部服务器状态栏（task-29）：数值与注入文本一致、按轮询刷新、
+    //      无终端会话时回到占位、exec 失败中文化 + 红点，
+    //      并回归用户最初的抱怨——终端最后一行被裁
+    // -----------------------------------------------------------------------
+    /** 读取状态栏现场：各字段文本、状态点颜色（用临时节点把 CSS 令牌换算成 rgb 便于比对） */
+    const readServerBar = `(() => {
+      const bar = document.querySelector('.server-bar')
+      if (!bar) return null
+      const dot = bar.querySelector('.server-bar-dot')
+      const probe = document.createElement('span')
+      document.body.appendChild(probe)
+      probe.style.background = 'var(--danger)'
+      const dangerRgb = getComputedStyle(probe).backgroundColor
+      probe.style.background = 'var(--success)'
+      const successRgb = getComputedStyle(probe).backgroundColor
+      probe.remove()
+      const items = Array.from(bar.querySelectorAll('.server-bar-item'))
+      return {
+        hint: ((bar.querySelector('.server-bar-hint') || {}).textContent || '').trim(),
+        host: ((bar.querySelector('.server-bar-host') || {}).textContent || '').trim(),
+        hostTitle: (bar.querySelector('.server-bar-host') || {}).title || '',
+        note: ((bar.querySelector('.server-bar-note') || {}).textContent || '').trim(),
+        itemTexts: items.map((el) => el.textContent.replace(/\\s+/g, ' ').trim()),
+        dotClass: dot ? dot.className : null,
+        dotColor: dot ? getComputedStyle(dot).backgroundColor : null,
+        dangerRgb,
+        successRgb,
+        dangerIsRed: (() => {
+          const rgb = dangerRgb.match(/\\d+/g) || []
+          return Number(rgb[0]) > Number(rgb[1]) && Number(rgb[0]) > Number(rgb[2])
+        })()
+      }
+    })()`
+    /** 读取终端画布与可用高度的关系，用于「最后一行不被裁」的回归断言 */
+    const readTerminalFit = `(() => {
+      const panes = document.querySelector('.panes')
+      const host = document.querySelector('.terminal-host:not(.hidden)')
+      if (!panes || !host) return null
+      const screen = host.querySelector('.xterm-screen')
+      const rows = host.querySelector('.xterm-rows')
+      const lastRow = rows && rows.lastElementChild
+      const style = getComputedStyle(host)
+      const padTop = parseFloat(style.paddingTop)
+      const padBottom = parseFloat(style.paddingBottom)
+      const hostRect = host.getBoundingClientRect()
+      const panesRect = panes.getBoundingClientRect()
+      const barRect = document.querySelector('.server-bar').getBoundingClientRect()
+      return {
+        panesOverflow: getComputedStyle(panes).overflow,
+        panesClientHeight: panes.clientHeight,
+        panesScrollHeight: panes.scrollHeight,
+        hostBorderHeight: host.clientHeight,
+        hostContentHeight: host.clientHeight - padTop - padBottom,
+        screenHeight: screen ? screen.offsetHeight : null,
+        rowsHeight: rows ? rows.offsetHeight : null,
+        rowCount: rows ? rows.children.length : 0,
+        lastRowBottom: lastRow ? lastRow.getBoundingClientRect().bottom : null,
+        hostContentBottom: hostRect.bottom - padBottom,
+        panesBottom: panesRect.bottom,
+        barTop: barRect.top,
+        barBottom: barRect.bottom,
+        barWidth: Math.round(barRect.width),
+        windowHeight: window.innerHeight,
+        windowWidth: window.innerWidth
+      }
+    })()`
+    /** 把 DOM 表达式的返回值取成对象（Runtime.evaluate 不支持顶层 await，这里只包 JSON） */
+    const readJson = async (expression) =>
+      JSON.parse(await cdp.evaluate(`JSON.stringify(${expression})`))
+
+    // 12.19a 切到 SFTP 标签后没有激活的终端会话，状态栏应当是占位提示而不是上一台机器的数字
+    // （12.18 结束时已停在 SFTP 标签上，这里再切一次让前置状态不依赖上一条用例的收尾动作）
+    await cdp.evaluate(`window.__e2eUI.activateSftpTab()`)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar .server-bar-hint')?.textContent.includes('未连接会话') === true`,
+      'SFTP 标签下状态栏显示「未连接会话」占位'
+    )
+
+    const barIdle = await readJson(readServerBar)
+    assert(
+      barIdle.itemTexts.length === 0 && !barIdle.host,
+      `占位态不渲染任何服务器字段（现场 ${JSON.stringify(barIdle.itemTexts)}）`
+    )
+
+    // 12.19b 打开终端后状态栏出现，CPU / 内存 / 磁盘 / 负载与注入的 /proc 文本逐项一致
+    resetExecFixture({ outputs: [STATS_TEXT_A, STATS_TEXT_B] })
+    await cdp.evaluate(`window.__e2eUI.activateLastTerminalTab()`)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar-item b')?.textContent === '16.7'`,
+      '状态栏出现并按第一轮采样文本显示 CPU 16.7%'
+    )
+    const barA = await readJson(readServerBar)
+    console.log(`[信息] 状态栏现场（第一轮采样）：${JSON.stringify(barA)}`)
+    const itemOf = (bar, prefix) => bar.itemTexts.find((text) => text.startsWith(prefix)) || ''
+    // 状态栏显示的是「当前激活标签」所连的会话：取激活标签标题做对照，而不是写死某个连接名
+    const activeTabTitle = (
+      await cdp.evaluate(`document.querySelector('.tab.active .tab-title')?.textContent ?? ''`)
+    ).trim()
+    assert(
+      barA.host === activeTabTitle && barA.host.length > 0,
+      `状态栏显示当前激活标签所连会话名（状态栏 ${JSON.stringify(barA.host)} = 标签 ${JSON.stringify(activeTabTitle)}）`
+    )
+    assert(
+      /^[^@\s]+@127\.0\.0\.1:2222$/.test(barA.hostTitle),
+      `状态栏悬停提示给出当前会话的连接详情（用户名@主机:端口，title=${JSON.stringify(barA.hostTitle)}）`
+    )
+    assert(
+      barA.dotClass.includes('up') && !barA.dotClass.includes('down'),
+      `采样成功时主机名前是绿点（class=${barA.dotClass}）`
+    )
+    assert(
+      /^CPU 16\.7%$/.test(itemOf(barA, 'CPU')),
+      `CPU 使用率与注入文本一致：期望 16.7%（idle+iowait 口径），实际 ${JSON.stringify(itemOf(barA, 'CPU'))}`
+    )
+    assert(
+      /^内存 12\.0 GB \/ 16\.0 GB\s*75%$/.test(itemOf(barA, '内存')),
+      `内存与注入的 MemTotal/MemAvailable 一致：期望已用 12 GiB / 共 16 GiB（75%），实际 ${JSON.stringify(itemOf(barA, '内存'))}`
+    )
+    assert(
+      /^磁盘 50\.0 GB \/ 100 GB\s*50%$/.test(itemOf(barA, '磁盘')),
+      `磁盘与注入的 df -kP / 一致：期望已用 50 GiB / 共 100 GiB（50%），实际 ${JSON.stringify(itemOf(barA, '磁盘'))}`
+    )
+    assert(
+      /^负载 0\.52 0\.58 0\.59$/.test(itemOf(barA, '负载')),
+      `平均负载与注入的 /proc/loadavg 一致：期望 0.52 0.58 0.59，实际 ${JSON.stringify(itemOf(barA, '负载'))}`
+    )
+    assert(
+      barA.note.includes('每 5 秒刷新'),
+      `状态栏标注轮询间隔与采样时刻（${JSON.stringify(barA.note)}）`
+    )
+    // 采样必须走独立 exec 通道：命令里有 /proc/stat 与 df，而终端 shell 累计输入里不该出现它
+    const lastExecCommand = execFixture.commands[execFixture.commands.length - 1] || ''
+    assert(
+      execFixture.commands.length >= 1 &&
+        lastExecCommand.includes('/proc/stat') &&
+        lastExecCommand.includes('df -kP /') &&
+        !shellReceived().toString('utf8').includes('/proc/stat'),
+      `采样经独立 exec 通道下发且不占用终端 shell（exec ${execFixture.commands.length} 次，shell 输入 ${shellReceived().length} 字节）`
+    )
+    // 状态栏是窗口底部通栏：横跨整个窗口宽度，且贴在窗口底边
+    const barFit = await readJson(readTerminalFit)
+    assert(
+      Math.abs(barFit.barBottom - barFit.windowHeight) <= 2 &&
+        barFit.barWidth >= barFit.windowWidth - 2,
+      `状态栏位于窗口底部并通栏（宽 ${barFit.barWidth}/${barFit.windowWidth}px，底边 ${Math.round(barFit.barBottom)}/${barFit.windowHeight}px）`
+    )
+
+    // 12.19c 数值会按轮询间隔刷新：第二轮 exec 返回另一份文本，字段应整体变化
+    const refreshStart = Date.now()
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar-item b')?.textContent === '42.5'`,
+      '等待一轮轮询后状态栏刷新为第二轮采样文本（CPU 42.5%）',
+      12000
+    )
+    const refreshMs = Date.now() - refreshStart
+    const barB = await readJson(readServerBar)
+    console.log(
+      `[信息] 状态栏现场（第二轮采样，距上次断言 ${refreshMs}ms）：${JSON.stringify(barB)}`
+    )
+    assert(
+      execFixture.commands.length >= 2,
+      `状态栏按轮询重新采样（服务端已收到 ${execFixture.commands.length} 次 exec）`
+    )
+    assert(
+      /^内存 8\.0 GB \/ 16\.0 GB\s*50%$/.test(itemOf(barB, '内存')) &&
+        /^磁盘 75\.0 GB \/ 100 GB\s*75%$/.test(itemOf(barB, '磁盘')) &&
+        /^负载 1\.20 1\.10 1\.00$/.test(itemOf(barB, '负载')),
+      `刷新后内存 / 磁盘 / 负载同步变化（内存 ${JSON.stringify(itemOf(barB, '内存'))}，磁盘 ${JSON.stringify(itemOf(barB, '磁盘'))}，负载 ${JSON.stringify(itemOf(barB, '负载'))}）`
+    )
+
+    // 12.19d 关闭终端标签后回到占位：先只留一个终端标签，再把它关掉（此时只剩 SFTP 标签）
+    for (let guard = 0; guard < 6; guard += 1) {
+      const remaining = await cdp.evaluate(`(() => {
+        const tabs = Array.from(document.querySelectorAll('.tab')).filter((el) => {
+          const badge = el.querySelector('.tab-kind')
+          return badge && badge.textContent.trim() === '>_'
+        })
+        if (tabs.length <= 1) return tabs.length
+        const close = tabs[0].querySelector('.tab-icon[title="关闭"]')
+        if (!close) throw new Error('终端标签上没有关闭按钮')
+        close.click()
+        return tabs.length
+      })()`)
+      if (remaining <= 1) break
+      await sleep(250)
+    }
+    await cdp.evaluate(`window.__e2eUI.activateLastTerminalTab()`)
+    await waitForCondition(
+      cdp,
+      `!!document.querySelector('.server-bar-item b')`,
+      '只剩一个终端标签时状态栏仍有服务器字段（关闭动作没有误清状态栏）'
+    )
+    await cdp.evaluate(`(() => {
+      const tabs = Array.from(document.querySelectorAll('.tab')).filter((el) => {
+        const badge = el.querySelector('.tab-kind')
+        return badge && badge.textContent.trim() === '>_'
+      })
+      const close = tabs[tabs.length - 1].querySelector('.tab-icon[title="关闭"]')
+      if (!close) throw new Error('终端标签上没有关闭按钮')
+      close.click()
+      return true
+    })()`)
+    await waitForCondition(
+      cdp,
+      `document.querySelectorAll('.tab').length > 0 &&
+       Array.from(document.querySelectorAll('.tab')).every((el) => {
+         const badge = el.querySelector('.tab-kind')
+         return !badge || badge.textContent.trim() !== '>_'
+       }) &&
+       document.querySelector('.server-bar-hint')?.textContent.includes('未连接会话') === true`,
+      '关闭最后一个终端标签后状态栏回到「未连接会话」占位'
+    )
+
+    // 12.19e exec 失败：状态栏给出中文化的简短提示（不得漏出 IPC 包装），主机名前是红点
+    resetExecFixture({ mode: 'fail' })
+    await cdp.evaluate(`window.__e2eUI.openConnection('E2E 测试机')`)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar-dot.down') !== null`,
+      'exec 失败后状态栏主机名前出现红点（down）'
+    )
+    const barFail = await readJson(readServerBar)
+    console.log(`[信息] 状态栏现场（exec 失败）：${JSON.stringify(barFail)}`)
+    assert(
+      barFail.dotColor === barFail.dangerRgb && barFail.dangerIsRed,
+      `红点用的就是 --danger 令牌且确实是红色（点 ${barFail.dotColor}，令牌 ${barFail.dangerRgb}）`
+    )
+    assert(
+      barFail.note.includes('取不到数据') && barFail.note.length <= 60,
+      `失败提示是简短中文说明（${JSON.stringify(barFail.note)}）`
+    )
+    assert(
+      !barFail.note.includes('Error invoking remote method') && !/^Error\b/.test(barFail.note),
+      `失败提示不含 IPC 包装前缀（现场 ${JSON.stringify(barFail.note)}）`
+    )
+    assert(
+      /^CPU —$/.test(itemOf(barFail, 'CPU')) &&
+        /^内存 — \/ —$/.test(itemOf(barFail, '内存')) &&
+        /^磁盘 — \/ —$/.test(itemOf(barFail, '磁盘')),
+      `取不到数据时字段显示占位「—」而不是上一轮数字（${JSON.stringify(barFail.itemTexts)}）`
+    )
+    // 采样失败不能让状态栏永久停在错误态：把夹具换回正常文本，下一轮应自动恢复
+    resetExecFixture({ outputs: [STATS_TEXT_B] })
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar-dot.up') !== null &&
+       document.querySelector('.server-bar-item b')?.textContent === '42.5'`,
+      '失败后下一轮轮询自动恢复（红点转绿点且数值回来）',
+      12000
+    )
+
+    // 12.19f 终端末行裁切回归已移到文件末尾的「17.」小节：那里的严格阈值在本轮实测中会失败
+    // （窗口变矮后末行被裁），放在最后可以保证失败时不挡住前面 300+ 项取证。
+
+    // -----------------------------------------------------------------------
     // 13. 终端搜索：Ctrl+F 展开搜索栏，命中计数随关键词变化
     // 放在最后执行：搜索栏一旦因产品缺陷不可用，不会挡住前面的用例取证
     // -----------------------------------------------------------------------
@@ -3639,6 +3994,97 @@ async function main() {
       throw new Error(`重新加载后渲染根节点被卸载：${JSON.stringify(rootAfterReload)}`)
     }
     pass(`重新加载后根节点仍挂载（内容长度 ${rootAfterReload.根节点内容长度}）`)
+
+    // -----------------------------------------------------------------------
+    // 17. 终端末行裁切回归（task-29 验收点五，用户最初的抱怨）
+    // 关注点：终端画布（.xterm-screen）高度必须跟着 .panes 可用高度走，最后一行不能被裁。
+    // 放在最后执行：本轮实测「窗口变矮后末行仍会被裁」，严格阈值会失败，
+    // 放最后可以保证失败时不挡住前面 300+ 项取证（与第 13 节同样的取舍）。
+    // -----------------------------------------------------------------------
+    // 第 15 节的「忽略」路径可能把标签全关掉了，这里重新开一个终端作为测量对象
+    await cdp.evaluate(`window.__e2eUI.openConnection('E2E 测试机')`)
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.server-bar-item b') !== null &&
+       document.querySelector('.terminal-host:not(.hidden) .xterm-screen') !== null`,
+      '重新打开终端后状态栏与终端画布就绪（末行裁切回归的测量对象）'
+    )
+    const fit = await readJson(readTerminalFit)
+    console.log(`[信息] 终端与可用高度现场：${JSON.stringify(fit)}`)
+    assert(
+      fit.panesOverflow.split(' ').every((value) => value === 'hidden'),
+      `.panes 的 overflow 生效，超高内容会被裁在容器内（computed overflow=${JSON.stringify(fit.panesOverflow)}）`
+    )
+    assert(
+      fit.rowCount > 0 && fit.screenHeight !== null && fit.screenHeight <= fit.panesClientHeight,
+      `终端画布不高于 .panes 可用高度：画布 ${fit.screenHeight}px ≤ .panes clientHeight ${fit.panesClientHeight}px（终端宿主内容盒 ${Math.round(fit.hostContentHeight)}px）`
+    )
+    assert(
+      fit.lastRowBottom !== null && fit.lastRowBottom <= fit.panesBottom + 0.5,
+      `终端最后一行完整落在可见区内：末行底边 ${fit.lastRowBottom?.toFixed(1)}px ≤ 裁剪边界 ${fit.panesBottom.toFixed(1)}px（共 ${fit.rowCount} 行）`
+    )
+    assert(
+      fit.panesBottom <= fit.barTop + 0.5,
+      `终端区域与底部状态栏不重叠（.panes 底边 ${fit.panesBottom.toFixed(1)}px ≤ 状态栏顶边 ${fit.barTop.toFixed(1)}px）`
+    )
+    // 末行与状态栏之间应当留出呼吸区。默认窗口下实测只剩 0px：最后一行确实没被裁，但仍然贴边。
+    // 根因是 addon-fit 读的是终端宿主的 border-box 高度、只扣 .xterm 元素自身的 padding，
+    // 宿主上下各 10px 的内边距因此被画布吃掉；按「发现」记录，下面「窗口变矮」用例会把它变成失败。
+    const gapToBar = fit.barTop - fit.lastRowBottom
+    assert(gapToBar >= 0, `末行底边不越过状态栏顶边（间距 ${gapToBar.toFixed(1)}px ≥ 0）`)
+    if (gapToBar < 8) {
+      console.log(
+        `[发现] 末行与底部状态栏间距仅 ${gapToBar.toFixed(1)}px，仍然「贴边」（末行未被裁，画布 ${fit.screenHeight}px ≤ 可见区 ${fit.panesClientHeight}px）。` +
+          `根因：addon-fit 取的是终端宿主 .terminal-host 的 border-box 高度 ${fit.hostBorderHeight}px，` +
+          `只扣 .xterm 元素自身 padding，因此宿主内容盒 ${Math.round(fit.hostContentHeight)}px 之外仍排了 ${fit.screenHeight - Math.round(fit.hostContentHeight)}px 画布（${fit.rowCount} 行 × 16px = ${fit.screenHeight}px）。` +
+          '建议把内边距从 .terminal-host 移到 .xterm 元素上（addon-fit 会扣除终端元素自身 padding）'
+      )
+    }
+    assert(
+      fit.screenHeight >= fit.panesClientHeight * 0.6 &&
+        fit.panesScrollHeight <= fit.panesClientHeight + 1,
+      `画布确实用满了可用高度（${fit.screenHeight}px ≥ 60% × ${fit.panesClientHeight}px），且 .panes 无溢出滚动区（scrollHeight ${fit.panesScrollHeight}px ≤ clientHeight ${fit.panesClientHeight}px）`
+    )
+
+    // 17.b 窗口变矮是「最后一行被裁」最常见的触发场景（应用允许最小高度 520px，见 main/index.ts）：
+    // 可用高度变化后必须重新 fit，且重新 fit 出来的画布不能越过裁剪边界。
+    // 实测 560px 内高时画布底边已越过 1px，520px 内高时越过 9px——正是用户抱怨的现象。
+    const dprNow = await cdp.evaluate(`window.devicePixelRatio`)
+    const shrunk = []
+    for (const height of [560, 520]) {
+      await cdp.setViewport(fit.windowWidth, height, dprNow)
+      await waitForCondition(
+        cdp,
+        `document.querySelector('.panes').clientHeight < ${fit.panesClientHeight}`,
+        `窗口变矮到 ${height}px 内高后 .panes 可用高度随之变小（用例确实改变了布局）`
+      )
+      await sleep(300)
+      shrunk.push(await readJson(readTerminalFit))
+    }
+    await cdp.clearViewport()
+    await waitForCondition(
+      cdp,
+      `document.querySelector('.panes').clientHeight === ${fit.panesClientHeight}`,
+      '取消视口覆盖后可用高度恢复（窗口恢复同样会重新 fit）'
+    )
+    for (const item of shrunk) {
+      console.log(`[信息] 窗口内高 ${item.windowHeight}px 的终端现场：${JSON.stringify(item)}`)
+    }
+    const [fitShort, fitMin] = shrunk
+    assert(
+      fitShort.screenHeight <= fitShort.panesClientHeight &&
+        fitMin.screenHeight <= fitMin.panesClientHeight,
+      `窗口变矮后画布仍不高于可用高度（560px：${fitShort.screenHeight} ≤ ${fitShort.panesClientHeight}；520px：${fitMin.screenHeight} ≤ ${fitMin.panesClientHeight}）`
+    )
+    assert(
+      fitShort.rowCount < fit.rowCount && fitMin.rowCount < fitShort.rowCount,
+      `窗口变矮后行数随之减少（${fit.rowCount} → ${fitShort.rowCount} → ${fitMin.rowCount} 行，证明画布是重新算的而不是沿用旧尺寸）`
+    )
+    assert(
+      fitShort.lastRowBottom <= fitShort.panesBottom + 0.5 &&
+        fitMin.lastRowBottom <= fitMin.panesBottom + 0.5,
+      `窗口变矮后最后一行仍完整可见（560px：末行底边 ${fitShort.lastRowBottom?.toFixed(1)}px vs 裁剪边界 ${fitShort.panesBottom.toFixed(1)}px；520px：${fitMin.lastRowBottom?.toFixed(1)}px vs ${fitMin.panesBottom.toFixed(1)}px）`
+    )
 
     console.log(`\n[结果] 全部通过，共 ${passed} 项`)
   } finally {

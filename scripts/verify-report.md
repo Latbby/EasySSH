@@ -1129,3 +1129,146 @@ node scripts/probe-key-input.cjs   # 期望：A 口径 "e Z\r"、B 口径双发�
 > 本轮结论：同名文件契约（缺省不覆盖 / overwrite / backup 命名 / 断点续传不进冲突）与终端真实键盘输入（含空格、大写组合、中文上屏）均已在打包产物与真实 SSH/SFTP 协议上独立复现并通过；失败项 0；1 条低级数据可见性发现、1 条文案口径与 2 条静态观察见 14.5，均只报告未修改。
 
 
+## 十五、第七轮（task-29）：底部服务器状态栏与终端末行裁切回归
+
+- **验证人**：verifier6（独立验证；写入范围仅 `scripts/**`，未修改任何 `src/**`，未执行任何 git 操作）
+- **时间**：2026-12-02 09:48–10:10（Asia/Shanghai）
+- **背景**：窗口底部新增**服务器状态栏**（当前终端标签所连远端的 CPU / 内存 / 磁盘 / 负载，5 秒轮询），并顺带处理用户最初的抱怨「底部文字太靠边 / 最后一行被裁」。冻结契约：`IPC.statRemote`、`window.api.stats.remote(sessionId)`、`RemoteStatsVO`（`cpuPercent` 空闲取 **idle+iowait**、`memoryTotal/memoryUsed` 字节、`diskTotal/diskUsed` 字节、`loadAverage: number[]`、`sampledAt`、`unavailableReason?`）。
+- **验收标准**：① 状态栏数值与远端 `/proc` 文本逐项一致；② 按轮询间隔自动刷新；③ 没有激活的终端会话时回到「未连接会话」占位；④ exec 失败显示**中文化后的简短提示**（不含 IPC 包装）且主机名前是红点；⑤ **回归**：终端画布高度不超过 `.panes` 可用高度、最后一行不被裁。
+
+### 15.1 本轮脚本改动（仅 `scripts/**`）
+
+| 文件 | 改动 |
+| --- | --- |
+| `scripts/e2e-smoke.cjs` | 测试 SSH 服务端补 **`exec` 处理器**（按「输出队列」返回固定 Linux 文本，可切 `fail` 模式：无标准输出 + 退出码 1 + stderr）；新增 **12.19 状态栏用例 24 项**与 **17 终端末行裁切回归 13 项**（含 1 项失败，见 15.5）；新增 `readServerBar` / `readTerminalFit` 两个现场采集表达式与 `waitForShellBytes` 有界等待；文件头补第 15 条说明与 electron 副本自动处置说明 |
+| `scripts/electron-dist.cjs` | **新增**（开发态 Electron 定位助手）：把**整个** electron dist 目录复制到 `%TEMP%\easyssh-electron-dist` 并执行 `icacls "<目录>" /setintegritylevel Medium /T /C`，写好标记后复用；`E2E_ELECTRON_BIN` 指向不完整目录（只拷了 exe，缺 `icudtl.dat` / `*.pak` / `locales`）时自动降级到整体副本 |
+| `scripts/ui-shot.cjs` | 测试服务端补 `exec` 处理器（返回与 e2e 同源的固定文本，截图里状态栏显示真实数值）；`resolveElectron` 接入 `electron-dist.cjs`，无环境变量也无打包产物时自动准备副本；文件头补「必须整体复制 + 重置完整性标签」的说明 |
+| `scripts/verify-report.md` | 本节（历史第一至十四节未做任何删改） |
+
+### 15.2 用例与实测数值
+
+**A. 状态栏五项断言（e2e 12.19a–e，新增 24 项，全部通过）**
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| ① 数值正确 | CPU / 内存 / 磁盘 / 负载与注入的 `/proc` 文本逐项一致 | `CPU 16.7%`；`内存 12.0 GB / 16.0 GB 75%`；`磁盘 50.0 GB / 100 GB 50%`；`负载 0.52 0.58 0.59` |
+| | 会话名与「当前激活标签」一致 | 状态栏 `E2E 密钥变更机` = 激活标签 `E2E 密钥变更机`；悬停 `title` = `e2e-hk@127.0.0.1:2222` |
+| | 采样成功时主机名前是**绿点** | `class=server-bar-dot up`，`rgb(74, 222, 128)` = `--success` |
+| | 采样走**独立 exec 通道**、不占用终端 shell | 服务端收到 exec 1 次（命令含 `/proc/stat`、`df -kP /`），shell 累计输入 78 字节且不含采样命令 |
+| | 状态栏贴在窗口底部并通栏 | 宽 `1267/1267px`，底边 `785/785px` |
+| ② 会刷新 | 第二轮采样文本整体变化 | 距首次断言 **4806ms** 后：`CPU 42.5%`；`内存 8.0 GB / 16.0 GB 50%`；`磁盘 75.0 GB / 100 GB 75%`；`负载 1.20 1.10 1.00`；服务端累计 2 次 exec |
+| ③ 回到占位 | SFTP 标签下不显示上一台机器的数字 | 提示「未连接会话 —— 打开一个终端后显示服务器状态」，字段数 `[]` |
+| | 关闭最后一个终端标签后回到占位 | 终端标签数归零且无残留字段，占位提示重新出现 |
+| ④ exec 失败 | 中文化简短提示、无 IPC 包装 | `取不到数据：远端命令没有输出（退出码 1：E2E-采样不可用）`（31 字，不含 `Error invoking remote method`，不以 `Error` 开头） |
+| | 主机名前是**红点** | `class=server-bar-dot down`，`rgb(255, 122, 144)` = `--danger`（且实测 r>g、r>b 确为红色） |
+| | 取不到数据时字段显示占位而不是旧值 | `["CPU —","内存 — / —","磁盘 — / —"]` |
+| | 失败不是终态：下一轮自动恢复 | 红点转绿点且数值回到 `42.5%` |
+
+**B. 终端末行裁切回归（e2e 第 17 节，新增 13 项：12 通过 / 1 失败）**
+
+默认窗口（视口 1267×785，打包产物）现场实测：
+
+| 指标 | 实测 | 判读 |
+| --- | --- | --- |
+| `.panes` computed overflow | `hidden` | 裁切防护生效 |
+| `.panes` clientHeight / scrollHeight | `714 / 714` | 无溢出滚动区 |
+| `.xterm-screen` offsetHeight | `704`（44 行 × 16px） | **704 ≤ 714**：画布不高于可用高度（任务要求的比较） |
+| 末行底边 / 裁剪边界 | `759.0 / 759.0` | 最后一行完整可见，**没有被裁** |
+| `.panes` 底边 / 状态栏顶边 | `759.0 / 759.0` | 终端与状态栏不重叠；但**间距 0px（仍然贴边）** |
+| 反向约束 | `704 ≥ 60% × 714` | 断言不空转（画布确实用满了高度） |
+
+**窗口变矮后失败**（应用允许最小高度 520px，见 `src/main/index.ts:112`）——两条高度都实测：
+
+| 窗口内高 | `.panes` 可用高度 | 行数 | 画布高度 | 末行底边 vs 裁剪边界 | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| 785px（默认） | 714 | 44 | 704 | 759.0 / 759.0 | 未裁，间距 0px |
+| 560px | 489 | 30 | 480 | **535.0 / 534.0** | **末行被裁 1px**（scrollHeight 490 > clientHeight 489） |
+| 520px（最小） | 449 | 28 | 448 | **503.0 / 494.0** | **末行被裁 9px**（scrollHeight 458 > clientHeight 449） |
+
+失败项原文：`[失败] 断言失败：窗口变矮后最后一行仍完整可见（560px：末行底边 535.0px vs 裁剪边界 534.0px；520px：503.0px vs 494.0px）`。两次运行的数值可复现，且与「溢出量 = 宿主下内边距 10px − (.panes 高度 mod 16)」的推算完全吻合（489 mod 16 = 9 → 1px；449 mod 16 = 1 → 9px）。根因、证据与修法见 15.5。
+
+**C. 状态栏的 ui-shot 取证**
+
+`03-terminal.png` 底部实测渲染：`● 测试环境　CPU 16.7%　内存 12.0 GB / 16.0 GB 75%　磁盘 50.0 GB / 100 GB 50%　负载 0.52 0.58 0.59`，右端 `每 5 秒刷新 · 10:02:11`（截图见 `scripts/ui-shots/after/03-terminal.png`）。若不给测试服务端补 exec，状态栏在该脚本里只会显示「取不到数据」，因此本轮顺手补上。
+
+### 15.3 复跑结果（串行，全程独占 127.0.0.1:2222 / 2223 / 2323 / 9333 / 9455）
+
+| 步骤 | 命令 | 结果 |
+| --- | --- | --- |
+| 基线 8 脚本 | `npm run verify` | **8 + 27 + 17 + 34 + 40 + 31 + 37 + 10 = 204 项通过，失败 0，退出码 0**（新增 `verify:stats` 34 项；其余 7 个脚本项数与第十四节一致：170 + 34 = 204） |
+| 打包 | `npm run build:unpack` | `typecheck` / `electron-vite build` / `electron-builder --dir` / `scripts/fix-dist.cjs` 全部退出码 0（fix-dist 报「完整性标签已重置为 Medium」「校验通过」），e2e 跑的就是该产物 |
+| 端到端 | `node scripts/e2e-smoke.cjs` | **320 项：319 通过 / 1 失败，退出码 1**；基线 283 项逐条保留（逐行对比日志：新增 37 项 = 状态栏 24 + 末行裁切回归 13） |
+| 界面取证 | `node scripts/ui-shot.cjs --only=all --checks=all`（`E2E_ELECTRON_BIN` → `%TEMP%\easyssh-electron-dist\electron.exe`，由 `electron-dist.cjs` 自动整体复制 + `icacls` 重置标签） | **18 张截图 + 3 项检查（dpr / drag / contrast）全部完成，`failures: []`，退出码 0**；dpr「跨密度一致（行高 16 / 列宽 8.19 / 126 列）」；drag `pathResolved=true`、远端 262287 字节 `matchesLocal=true`；contrast 除脚本自身标注的「标签栏激活符号（非文本，4.02:1，阈值不适用）」外全部达标 |
+
+新增断言失败一律非零退出（本轮实证）：
+- 第 1/2 次运行在 12.19b 因「写死连接名」「连接详情用户名写死为 tester」失败 → `[失败]` + 退出码 **1**（脚本侧问题，已改为与激活标签 / 格式正则比对）；
+- 第 3 次运行在「末行与状态栏间距 ≥ 8px」失败（实测 0px）→ 退出码 **1**；该阈值未写入产品验收标准，改为「发现 + 间距 ≥ 0」的硬约束；
+- 第 4 次运行 **313 项全绿**（30 项新增）；第 6/7 次运行在**既有**用例 12.17.4 失败（见 15.5 的脚本竞态），加有界等待后第 8 次通过；
+- 第 8 次（最终）**320 项：319 通过 / 1 失败，退出码 1**，失败项是 17 节「窗口变矮后末行仍完整可见」，即本轮发现的真实缺陷。
+
+关键证据（截取）：
+- `[通过] CPU 使用率与注入文本一致：期望 16.7%（idle+iowait 口径），实际 "CPU 16.7%"`
+- `[通过] 刷新后内存 / 磁盘 / 负载同步变化（内存 "内存 8.0 GB / 16.0 GB50%"，磁盘 "磁盘 75.0 GB / 100 GB75%"，负载 "负载 1.20 1.10 1.00"）`
+- `[通过] 关闭最后一个终端标签后状态栏回到「未连接会话」占位`
+- `[通过] 失败提示不含 IPC 包装前缀（现场 "取不到数据：远端命令没有输出（退出码 1：E2E-采样不可用）"）`
+- `[通过] 红点用的就是 --danger 令牌且确实是红色（点 rgb(255, 122, 144)，令牌 rgb(255, 122, 144)）`
+- `[通过] 终端画布不高于 .panes 可用高度：画布 704px ≤ .panes clientHeight 714px`
+- `[通过] 终端最后一行完整落在可见区内：末行底边 759.0px ≤ 裁剪边界 759.0px（共 44 行）`
+- `[通过] 窗口变矮后行数随之减少（44 → 30 → 28 行，证明画布是重新算的而不是沿用旧尺寸）`
+- `[发现] 末行与底部状态栏间距仅 0.0px，仍然「贴边」（末行未被裁，画布 704px ≤ 可见区 714px）……`
+- `[失败] 断言失败：窗口变矮后最后一行仍完整可见（560px：末行底边 535.0px vs 裁剪边界 534.0px；520px：503.0px vs 494.0px）`
+
+### 15.4 未覆盖项与取证限制
+
+| 项 | 原因 |
+| --- | --- |
+| 非 Linux 远端（macOS / BSD、容器内无 `df`）的降级文案 | e2e 的 exec 夹具只注入 Linux 文本；「当前仅支持 Linux 主机」与「部分字段缺失仍返回」由 `verify-stats` 的纯函数用例覆盖，e2e 未重复 |
+| **窗口隐藏时暂停轮询**（`document.visibilityState !== 'visible'`） | CDP 无法把 Electron 窗口真实切到后台（`Page.setWebLifecycleState` 只影响页面生命周期，不改变 visibilityState 语义），该分支只有静态阅读（`StatusBar.tsx:86`），本轮未做运行时取证 |
+| 轮询节拍是否严格 5 秒 | 只断言「数值确实换了一轮」与实测间隔 4806ms（含 200ms 轮询粒度）；未断言 5000±50ms，避免把调度抖动变成偶发失败 |
+| exec 超时路径（4s 未返回）的界面表现 | 该路径由 `verify-stats` ③（显式 300ms / 默认 4000ms）在真实 exec 通道上覆盖；e2e 夹具无法让 exec 永久挂起又不拖慢整轮 |
+| 使用率颜色档位（`warn` ≥70% / `danger` ≥90%） | 注入文本的内存 75% 命中 `warn` 类，但未对 class 与颜色做断言；`danger` 档未构造 |
+| 多监视器 / 系统 DPI 变化下状态栏的 26px 高度与文字截断 | ui-shot 的 dpr 检查覆盖 1 / 1.25 / 1.5 / 2 的终端排版一致性，未逐档核对状态栏文本是否被 `max-width: 46%` 省略（`.server-bar-note`） |
+| 打包产物与开发态的一致性 | e2e 跑打包产物、ui-shot 跑开发态（同一份 `out/` 构建）；两者都验过，但未做逐像素对比 |
+| 12.1–12.18 期间状态栏的显示内容 | 那些小节只要求「有终端标签」，没有人断言状态栏；exec 夹具此时队列为空，状态栏会显示「取不到数据：远端命令没有输出（退出码 0）」，`e2e-electron.log` 里也会留下对应的 `stat:remote` 报错——这是**夹具默认值**造成的预期噪声，不是产品缺陷（12.19 会显式注入文本） |
+
+### 15.5 发现（`src/**` 只报告、未修改）
+
+| 级别 | 发现 | 位置 | 证据与建议 |
+| --- | --- | --- | --- |
+| **中（用户最初的抱怨未完全闭环，e2e 断言失败）** | **终端画布不吃宿主的内边距：默认窗口下末行与状态栏间距 0px（贴边），窗口变矮后末行直接被裁（560px 内高裁 1px、最小 520px 内高裁 9px）** | `src/renderer/src/components/TerminalView.tsx`（fit 调用）、`src/renderer/src/assets/main.css:863-867`（`.terminal-host { padding: 10px 12px }`） | e2e 第 17 节实测：默认 785px 内高时 `.terminal-host` border-box 高度 `714px`、内容盒 `694px`，而 `.xterm-screen` = `704px`（44 行 × 16px）→ 末行底边 = `.panes` 底边 = 状态栏顶边 = `759.0px`（间距 0px）；560px 内高时末行底边 `535.0px` > 裁剪边界 `534.0px`；520px（应用最小高度）时 `503.0px` > `494.0px`，且 `.panes` 的 scrollHeight（458）已大于 clientHeight（449）。根因：`@xterm/addon-fit` 的 `proposeDimensions()` 读的是宿主元素 `getComputedStyle(...).height`（`box-sizing: border-box` 下为 714），只扣除**终端元素自身**（`.xterm`）的 padding，宿主的 10px 内边距因此不计入，画布从内容盒顶部起算后必然多出「10px − (.panes 高度 mod 16)」，溢出量 ∈ [-5px, +10px] 且 `minHeight: 520` 让用户可达。**建议把上下内边距从 `.terminal-host` 移到 `.xterm` 元素上**（fit 会扣掉终端元素自身的 padding），或改成「无 padding 的宿主 + 内部留白」结构；修好后 e2e 第 17 节的失败断言会自然转绿，贴边发现也随之消失 |
+| 观察（脚本侧竞态，已按不削弱断言的方式修好） | 既有用例 12.17.4「中文上屏」直接读服务端字节，与「xterm → IPC → 主进程 → SSH → 测试进程」的异步到达抢跑：第 6/7 次运行连续误报 2 次（`收到 ""`），相邻的 Shift+Z 用例因为多一次 CDP 往返而稳定通过 | `scripts/e2e-smoke.cjs`（12.17.4） | 修法：新增 `waitForShellBytes(from, expected, timeout=3000)` 有界等待，**断言本体与强度完全不变**（仍要求字节逐字节等于 `中文上屏`，真丢失时等待超时后照样失败），失败文案额外带「屏幕是否已回显」便于区分竞态与真丢数据；同一模式在 12.17.3 也存在，建议后续一并加等待 |
+| 观察（脚本侧，非 src 问题） | `scripts/e2e-smoke.cjs` 存在**改动前就有**的 4 处 prettier 格式漂移（3 处 `waitForCondition(cdp, …)` 单行超宽、1 处 `mixedCancelMessage` 长条件），`prettier --check` 因此报 warn | `scripts/e2e-smoke.cjs` | 本轮只把自己新增的代码写成 prettier 干净（`prettier --check` 剩余 21 行差异全部落在未改动的历史代码上），没有顺手重排历史行，避免给 review 制造噪声；建议后续单独用 `npm run format` 或专门一次提交处理 |
+| 观察（环境） | `E2E_ELECTRON_BIN` 若只指向 `electron.exe`（目录里缺资源），现象是 `Invalid file descriptor to ICU data`，**不是**完整性标签问题；而整体复制后又会继承源的 Low 标签 | `scripts/electron-dist.cjs` | 本轮把两步都固化进脚本：环境变量指向不完整目录时自动降级到 `%TEMP%\easyssh-electron-dist`（整体复制 76 个文件 + `icacls /setintegritylevel Medium /T /C`），本次 ui-shot 与 e2e 开发态均由此路径启动成功 |
+
+### 15.6 本轮复现指引
+
+```powershell
+cd <repo>
+
+# 0) 确认没有残留进程占端口（2222 / 2223 / 2323 / 9333 / 9455）
+#    注意：D:\application\EasySSH\EasySSH.exe 是独立安装版（用户正在运行的实例），不占上述端口，本轮未清理
+
+# 1) 基线 8 脚本（串行，勿并发；固定占用 127.0.0.1:2222，新增的 verify:stats 用 2223）
+npm run verify        # 期望：8 + 27 + 17 + 34 + 40 + 31 + 37 + 10 = 204 项，退出码 0
+
+# 2) 打包（e2e 优先跑 dist/win-unpacked，必须先打包再跑 e2e）
+npm run build:unpack
+
+# 3) 端到端（真实 Electron + CDP；测试服务端已支持 exec，状态栏用例的注入文本见 STATS_TEXT_A/B）
+node scripts/e2e-smoke.cjs
+# 期望：320 项（319 通过 / 1 失败），退出码 1；唯一失败项是第 17 节
+#       「窗口变矮后最后一行仍完整可见」，即 15.5 记录的终端 padding 缺陷；
+#       把上下内边距从 .terminal-host 移到 .xterm 之后应转为全绿
+
+# 4) 界面取证（开发态需 out/ 已构建；E2E_ELECTRON_BIN 可直接用脚本自动准备的副本）
+node -e "console.log(require('./scripts/electron-dist.cjs').ensureElectronDist().path)"
+$env:E2E_ELECTRON_BIN="$env:TEMP\easyssh-electron-dist\electron.exe"
+node scripts/ui-shot.cjs --only=all --checks=all
+# 期望：18 张截图 + 3 项检查（dpr / drag / contrast），退出码 0
+
+# 5) 只想看状态栏相关用例：直接搜 e2e 日志里的「状态栏」段，或观察 03-terminal.png 底部状态栏
+```
+
+> 本轮结论：状态栏五项验收（数值正确 / 会刷新 / 无会话回占位 / exec 失败中文化与红点 / 画布不超可用高度）已在**打包产物 + 真实 SSH exec 通道**上独立复现并通过，新增 37 项（状态栏 24 + 末行裁切回归 13），总计 **320 项：319 通过 / 1 失败，退出码 1**；8 个 verify 脚本 204 项、ui-shot 18 张 + 3 检查全绿。用户最初抱怨的「最后一行被裁」在**默认窗口尺寸**下已消除（画布 704px ≤ 可用 714px、末行未越过裁剪边界），但**同源缺陷在窗口变矮后仍然复现**：默认尺寸下间距 0px（贴边），560px 内高裁 1px、应用最小高度 520px 内高裁 9px，根因（addon-fit 不扣宿主 padding）与一行修法见 15.5，`src/**` 未改；该失败断言即为缺陷的回归防线，修好后自动转绿。
+
+

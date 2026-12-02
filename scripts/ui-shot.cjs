@@ -22,11 +22,15 @@
  *   node scripts/ui-shot.cjs --checks=contrast            # 只跑浅色主题对比度像素量测
  *   node scripts/ui-shot.cjs --checks=all                 # 三项检查都跑（可与 --only 叠加）
  *
- * 开发态前置：先 `npm run build` 产出 out/；E2E_ELECTRON_BIN 必须指向一份可用的 electron.exe。
- * 本机 node_modules/electron/dist/electron.exe 带 Low 完整性标签，开发态会以 0x80000003 退出，
- * 可复制一份到 %TEMP%（Medium 完整性）后指过去；脚本内不写死任何绕过路径：
- *   robocopy node_modules\electron\dist %TEMP%\ui-shot-electron /E
- *   $env:E2E_ELECTRON_BIN="$env:TEMP\ui-shot-electron\electron.exe"
+ * 开发态前置：先 `npm run build` 产出 out/。E2E_ELECTRON_BIN 可指向一份可用的 electron.exe，
+ * 但**必须是整个 electron dist 目录的副本**——只复制 electron.exe 会缺 icudtl.dat 与 *.pak，
+ * 启动时报 `Invalid file descriptor to ICU data`；而且复制会继承源文件的 Low 完整性标签，
+ * 复制后还要 `icacls "<目录>" /setintegritylevel Medium /T /C`，否则会以 0x80000003 退出。
+ * 这两步脚本已内置（scripts/electron-dist.cjs）：环境变量缺失或不完整时会自动整体复制并重置标签；
+ * 手工处置可参照：
+ *   robocopy node_modules\electron\dist %TEMP%\easyssh-electron-dist /E
+ *   icacls "%TEMP%\easyssh-electron-dist" /setintegritylevel Medium /T /C
+ *   $env:E2E_ELECTRON_BIN="$env:TEMP\easyssh-electron-dist\electron.exe"
  *
  * 输出状态（编号 - 文件名）：
  *   01-empty.png         空状态：没有任何连接、没有任何标签
@@ -64,6 +68,7 @@ const os = require('os')
 const path = require('path')
 const zlib = require('zlib')
 const { generateHostKey } = require('./host-key.cjs')
+const { ensureElectronDist } = require('./electron-dist.cjs')
 
 /** 仓库根目录 */
 const PROJECT_ROOT = path.resolve(__dirname, '..')
@@ -89,6 +94,19 @@ const FAKE_HOME = '/home/tester'
 const BIG_DIR = `${FAKE_HOME}/bigdir`
 /** 大目录的文件个数，与任务要求的 2000 行一致 */
 const BIG_DIR_ENTRIES = 2000
+/**
+ * 底部状态栏采样（exec 通道）返回的固定 Linux 文本，与 e2e-smoke.cjs 的夹具同源：
+ * CPU 16.7%（两条 cpu 行的 idle+iowait 口径）、内存 12/16 GiB、磁盘 50/100 GiB、负载 0.52/0.58/0.59。
+ * 没有它状态栏只会显示「取不到数据」，截图里就看不到本轮新增的真实数值。
+ */
+const STATS_SAMPLE_TEXT = [
+  'cpu  100 0 100 700 100 0 0 0 0 0',
+  'cpu  200 0 167 1533 100 0 0 0 0 0',
+  'MemTotal:       16777216 kB',
+  'MemAvailable:    4194304 kB',
+  '/dev/sda1       104857600 52428800  52428800  50% /',
+  '0.52 0.58 0.59 1/234 5678'
+].join('\n')
 /** 高 DPI 对照检查使用的像素密度序列 */
 const DPR_SWEEP = [1, 1.25, 1.5, 2]
 /**
@@ -659,6 +677,13 @@ function startTestServer(hostKey) {
         session.on('shell', (acceptShell) => serveShell(acceptShell()))
         // SFTP 面板截图需要真实 sftp 子系统
         session.on('sftp', (acceptSftp) => serveSftp(acceptSftp()))
+        // 底部状态栏按 5 秒轮询采样，没有 exec 通道时会一直显示「取不到数据」，截图取证需要真实数值
+        session.on('exec', (acceptExec) => {
+          const stream = acceptExec()
+          stream.write(`${STATS_SAMPLE_TEXT}\n`)
+          stream.exit(0)
+          stream.end()
+        })
       })
     })
   })
@@ -4155,15 +4180,15 @@ const CHECKS = [
 function resolveElectron() {
   const devBinary = process.env.E2E_ELECTRON_BIN
   if (devBinary) {
-    if (!fs.existsSync(devBinary)) {
-      throw new Error(`E2E_ELECTRON_BIN 指向的文件不存在：${devBinary}`)
-    }
+    // 完整性校验与「整体复制 dist + 重置完整性标签」都交给 electron-dist.cjs：
+    // 只指向一个 electron.exe 时会缺 icudtl.dat / *.pak，启动报 Invalid file descriptor to ICU data
+    const resolved = ensureElectronDist()
     const devMain = path.join(PROJECT_ROOT, 'out', 'main', 'index.js')
     if (!fs.existsSync(devMain)) {
       throw new Error('开发态需要先构建：请先执行 npm run build 产出 out/')
     }
     return {
-      command: devBinary,
+      command: resolved.path,
       args: ['.', `--remote-debugging-port=${CDP_PORT}`],
       mode: '开发态（E2E_ELECTRON_BIN）'
     }
@@ -4174,6 +4199,15 @@ function resolveElectron() {
       command: packaged,
       args: [`--remote-debugging-port=${CDP_PORT}`],
       mode: '打包产物 dist/win-unpacked'
+    }
+  }
+  // 既没有环境变量也没有打包产物：开发态兜底，自动准备一份可用的 electron 副本
+  const devMain = path.join(PROJECT_ROOT, 'out', 'main', 'index.js')
+  if (fs.existsSync(devMain)) {
+    return {
+      command: ensureElectronDist().path,
+      args: ['.', `--remote-debugging-port=${CDP_PORT}`],
+      mode: '开发态（自动准备的 electron 副本）'
     }
   }
   throw new Error(

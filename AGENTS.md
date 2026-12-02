@@ -81,8 +81,8 @@ npm run typecheck          # 类型检查（node + web 两份 tsconfig）
 npm run lint               # eslint（带缓存）
 npm run format             # prettier 格式化
 
-npm run verify             # 7 个协议/单元脚本，串行，不启动 Electron
-npm run verify:e2e         # 真实 Electron 打包产物 + 真实 SSH 会话的端到端（283 项）
+npm run verify             # 8 个协议/单元脚本，串行，不启动 Electron
+npm run verify:e2e         # 真实 Electron 打包产物 + 真实 SSH 会话的端到端（320 项）
 npm run ui:shot            # 界面截图取证（18 张 + 高DPI/拖拽/对比度检查）
 
 npm run build              # typecheck + electron-vite 构建到 out/
@@ -95,7 +95,11 @@ npm run build:win          # 目录版 + zip，并做打包后处理（见下）
 - 本机若设置了 `ELECTRON_RUN_AS_NODE=1`，`electron.exe` 会退化成纯 Node、开不了窗口；
   启动应用或跑 e2e 前要清掉（e2e 脚本内部已自动剔除）。
 - 开发态 `electron.exe` 可能带 Low 完整性标签：截图/e2e 需要把 electron 复制到 `%TEMP%`，
-  用 `E2E_ELECTRON_BIN` 指过去。
+  用 `E2E_ELECTRON_BIN` 指过去。**这件事已经脚本化**：`scripts/electron-dist.cjs` 会整体复制
+  electron dist 目录并重置标签，e2e / ui-shot 在开发态都经它启动。
+  手工准备时两件事都要做：只复制 `electron.exe` 会报 `Invalid file descriptor to ICU data`
+  （缺 `icudtl.dat` 等资源，看起来像沙箱问题其实不是）；复制还会**保留源文件的完整性标签**，
+  所以复制后必须 `icacls "<目录>" /setintegritylevel Medium /T /C`。
 - **强制完整性标签**：产物带 `Low Mandatory Level` 时双击会以 `0x80000003` 静默退出（无窗口、无日志）。
   `build:win` / `build:unpack` 末尾会跑 `scripts/fix-dist.cjs`：删除 zip 暂存目录、把标签重置为
   Medium 并逐个校验 exe；校验失败会直接构建失败。手工修：`icacls "<目录>" /setintegritylevel Medium /T /C`。
@@ -185,16 +189,17 @@ npm run build:win          # 目录版 + zip，并做打包后处理（见下）
 
 ## 7. 排查手册（现象 → 原因 → 处置）
 
-| 现象                                              | 常见原因                                                                       | 处置                                                                                                      |
-| ------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| 双击 exe 毫无反应，日志里连"主进程开始执行"都没有 | 产物/解压目录带 **Low 完整性标签**，Chromium 沙箱初始化失败（`0x80000003`）    | 解压到普通目录；`icacls "<目录>" /setintegritylevel Medium /T /C`；兜底 `start.bat`                       |
-| 出现 SmartScreen「Windows 已保护你的电脑」        | 未签名 + 文件带 MOTW                                                           | 更多信息 → 仍要运行；或先对 zip"解除锁定"再解压；彻底解决需代码签名证书                                   |
-| 编辑连接不回显密码，且连接报认证失败              | 更名/搬目录时漏了 `Local State`（safeCrypt 主密钥）                            | 现在启动会自检并自动恢复（写 `credential-key-repaired` 标记，只试一次）；迁移逻辑见 `src/main/migrate.ts` |
-| 上传同名文件没有提示                              | 调用方没走新的 `SftpUploadResultVO` 契约                                       | 传入 `conflictAction` 前必须先看 `conflicts`；界面见 `SftpPanel` 的冲突弹窗                               |
-| 打包出 0 字节 zip 或 `EBUSY`                      | 残留 `7za`/`EasySSH.exe` 进程占用 dist                                         | 先结束残留进程再重跑；构建脚本会等压缩进程结束再校验                                                      |
-| `npm run lint` 报大量 prettier 警告               | `.eslintcache` 在文件被外部改动后过期                                          | 删掉 `.eslintcache` 重跑（必要时 `npm run format`）                                                       |
-| 终端里某些键打不出来                              | 焦点不在终端（例如刚点过侧栏分隔条）、输入法组合状态、或自定义键处理把按键吞了 | 点一下终端区域；检查 `isAppShortcut` 与 `attachCustomKeyEventHandler` 的放行逻辑                          |
-| e2e 卡住不结束                                    | 残留进程占用 2222 端口，或应用实例没被清掉                                     | 结束 `EasySSH.exe`/`electron`/`node` 里的测试进程后重跑                                                   |
+| 现象                                              | 常见原因                                                                                                                      | 处置                                                                                                      |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 双击 exe 毫无反应，日志里连"主进程开始执行"都没有 | 产物/解压目录带 **Low 完整性标签**，Chromium 沙箱初始化失败（`0x80000003`）                                                   | 解压到普通目录；`icacls "<目录>" /setintegritylevel Medium /T /C`；兜底 `start.bat`                       |
+| 出现 SmartScreen「Windows 已保护你的电脑」        | 未签名 + 文件带 MOTW                                                                                                          | 更多信息 → 仍要运行；或先对 zip"解除锁定"再解压；彻底解决需代码签名证书                                   |
+| 编辑连接不回显密码，且连接报认证失败              | 更名/搬目录时漏了 `Local State`（safeCrypt 主密钥）                                                                           | 现在启动会自检并自动恢复（写 `credential-key-repaired` 标记，只试一次）；迁移逻辑见 `src/main/migrate.ts` |
+| 上传同名文件没有提示                              | 调用方没走新的 `SftpUploadResultVO` 契约                                                                                      | 传入 `conflictAction` 前必须先看 `conflicts`；界面见 `SftpPanel` 的冲突弹窗                               |
+| 打包出 0 字节 zip 或 `EBUSY`                      | 残留 `7za`/`EasySSH.exe` 进程占用 dist                                                                                        | 先结束残留进程再重跑；构建脚本会等压缩进程结束再校验                                                      |
+| `npm run lint` 报大量 prettier 警告               | `.eslintcache` 在文件被外部改动后过期                                                                                         | 删掉 `.eslintcache` 重跑（必要时 `npm run format`）                                                       |
+| 终端里某些键打不出来                              | 焦点不在终端（例如刚点过侧栏分隔条）、输入法组合状态、或自定义键处理把按键吞了                                                | 点一下终端区域；检查 `isAppShortcut` 与 `attachCustomKeyEventHandler` 的放行逻辑                          |
+| 终端最后一行被裁 / 文字贴到窗口底边               | `.terminal-host` 若按全局 `border-box` 计算，FitAddon 读到的「父高度」含上下内边距，画布按行高取整后会高出实际内容区最多 20px | 宿主必须 `box-sizing: content-box`（见 `main.css` 注释与验证报告第十五节）；窗口变矮时要有断言守住        |
+| e2e 卡住不结束                                    | 残留进程占用 2222 端口，或应用实例没被清掉                                                                                    | 结束 `EasySSH.exe`/`electron`/`node` 里的测试进程后重跑                                                   |
 
 ---
 
@@ -228,13 +233,13 @@ SHA256、数据目录与升级说明。
 
 ---
 
-## 9. 验证体系现状（截至 v1.1.0）
+## 9. 验证体系现状（截至 v1.1.0 + 状态栏）
 
-| 项目                 | 规模                  | 说明                                                                  |
-| -------------------- | --------------------- | --------------------------------------------------------------------- |
-| `npm run verify`     | 7 个脚本 / 170 项断言 | ssh 8、store 27、migrate 17、sftp 40、hostkey 31、resume 37、perf 10  |
-| `npm run verify:e2e` | 283 项断言            | 真实打包产物：IPC、safeStorage、真实 SSH/SFTP、界面交互、真实键盘输入 |
-| `npm run ui:shot`    | 18 张截图 + 3 项检查  | 高 DPI、真实拖拽（字节一致性）、对比度（文本 ≥4.5:1）                 |
+| 项目                 | 规模                  | 说明                                                                           |
+| -------------------- | --------------------- | ------------------------------------------------------------------------------ |
+| `npm run verify`     | 8 个脚本 / 204 项断言 | ssh 8、store 27、migrate 17、stats 34、sftp 40、hostkey 31、resume 37、perf 10 |
+| `npm run verify:e2e` | 320 项断言            | 真实打包产物：IPC、safeStorage、真实 SSH/SFTP、界面交互、真实键盘输入、状态栏  |
+| `npm run ui:shot`    | 18 张截图 + 3 项检查  | 高 DPI、真实拖拽（字节一致性）、对比度（文本 ≥4.5:1）                          |
 
 数字随迭代变化，**以脚本输出为准**；新增能力时请同步补断言，并在 `scripts/verify-report.md`
 里记录本轮的目的、入参、出参与实测结果。
