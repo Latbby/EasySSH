@@ -157,8 +157,6 @@ export interface RemoteStatsVO {
   diskUsed: number | null
   /** 根分区总字节数 */
   diskTotal: number | null
-  /** 1 / 5 / 15 分钟平均负载，取不到时为空数组 */
-  loadAverage: number[]
   /** 为什么没有完整数据，一句话中文说明；正常时为空 */
   unavailableReason?: string
 }
@@ -375,7 +373,7 @@ export interface SshClientApi {
   /** 远端服务器资源采样，供底部状态栏展示（复用该会话已建立的连接，不新建握手） */
   stats: {
     /**
-     * 采样指定终端会话所在服务器的 CPU / 内存 / 磁盘 / 负载。
+     * 采样指定终端会话所在服务器的 CPU / 内存 / 磁盘。
      * @param sessionId 终端会话 id
      * @returns 采样结果；连接已断开时抛错
      */

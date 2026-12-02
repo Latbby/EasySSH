@@ -62,7 +62,7 @@ function levelOf(percent: number | null): 'normal' | 'warn' | 'danger' {
 }
 
 /**
- * 底部状态栏：显示当前标签所连远端服务器的 CPU / 内存 / 磁盘与负载。
+ * 底部状态栏：显示当前标签所连远端服务器的 CPU / 内存 / 磁盘。
  * 按固定间隔向主进程采样（主进程复用该会话已有连接执行一次 exec），
  * 窗口不可见或没有终端会话时自动停止，避免无谓的远端开销。
  * @param props 见 Props
@@ -143,12 +143,6 @@ function StatusBar({ sessionId, title, detail }: Props): React.JSX.Element {
             {formatBytes(stats?.diskTotal ?? null)}
             {diskPercent !== null && <em>{diskPercent}%</em>}
           </span>
-
-          {stats && stats.loadAverage.length > 0 && (
-            <span className="server-bar-item">
-              负载 <b>{stats.loadAverage.map((item) => item.toFixed(2)).join(' ')}</b>
-            </span>
-          )}
 
           <span className="server-bar-spacer" />
 

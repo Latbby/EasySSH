@@ -82,7 +82,7 @@ npm run lint               # eslint（带缓存）
 npm run format             # prettier 格式化
 
 npm run verify             # 8 个协议/单元脚本，串行，不启动 Electron
-npm run verify:e2e         # 真实 Electron 打包产物 + 真实 SSH 会话的端到端（320 项）
+npm run verify:e2e         # 真实 Electron 打包产物 + 真实 SSH 会话的端到端（318 项）
 npm run ui:shot            # 界面截图取证（18 张 + 高DPI/拖拽/对比度检查）
 
 npm run build              # typecheck + electron-vite 构建到 out/
@@ -237,8 +237,8 @@ SHA256、数据目录与升级说明。
 
 | 项目                 | 规模                  | 说明                                                                           |
 | -------------------- | --------------------- | ------------------------------------------------------------------------------ |
-| `npm run verify`     | 8 个脚本 / 204 项断言 | ssh 8、store 27、migrate 17、stats 34、sftp 40、hostkey 31、resume 37、perf 10 |
-| `npm run verify:e2e` | 320 项断言            | 真实打包产物：IPC、safeStorage、真实 SSH/SFTP、界面交互、真实键盘输入、状态栏  |
+| `npm run verify`     | 8 个脚本 / 203 项断言 | ssh 8、store 27、migrate 17、stats 33、sftp 40、hostkey 31、resume 37、perf 10 |
+| `npm run verify:e2e` | 318 项断言            | 真实打包产物：IPC、safeStorage、真实 SSH/SFTP、界面交互、真实键盘输入、状态栏  |
 | `npm run ui:shot`    | 18 张截图 + 3 项检查  | 高 DPI、真实拖拽（字节一致性）、对比度（文本 ≥4.5:1）                          |
 
 数字随迭代变化，**以脚本输出为准**；新增能力时请同步补断言，并在 `scripts/verify-report.md`

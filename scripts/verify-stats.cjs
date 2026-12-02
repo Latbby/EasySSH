@@ -103,14 +103,13 @@ const LINUX_OUTPUT = [
   'MemTotal:       16384000 kB',
   'MemAvailable:    4096000 kB',
   '/dev/sda1       104857600 52428800 52428800  50% /',
-  '0.52 0.58 0.59 1/234 5678',
   ''
 ].join('\n')
 
 // macOS 形态：没有 /proc/stat、没有 /proc/meminfo，df 正常
 const MAC_OUTPUT = ['/dev/disk3s1s1 971350180 12345678 958000000 2% /', ''].join('\n')
 
-// 部分可用：有 cpu 与内存，没有 df 与 loadavg（对应「有内存没磁盘」）
+// 部分可用：有 cpu 与内存，没有 df（对应「有内存没磁盘」）
 const PARTIAL_OUTPUT = [
   'cpu  1000 200 500 8000 100 50 30 0 0 0',
   'cpu  1010 210 510 8100 150 50 30 0 0 0',
@@ -139,8 +138,7 @@ const EXPECT = {
   memoryTotal: 16384000 * 1024,
   memoryUsed: 12288000 * 1024,
   diskTotal: 104857600 * 1024,
-  diskUsed: 52428800 * 1024,
-  loadAverage: [0.52, 0.58, 0.59]
+  diskUsed: 52428800 * 1024
 }
 
 // ---------------------------------------------------------------------------
@@ -302,11 +300,6 @@ async function main() {
     `total=${linux.diskTotal} used=${linux.diskUsed}`
   )
   check(
-    JSON.stringify(linux.loadAverage) === JSON.stringify(EXPECT.loadAverage),
-    '①-A 平均负载解析正确',
-    `实际 ${JSON.stringify(linux.loadAverage)}`
-  )
-  check(
     linux.unavailableReason === undefined,
     '①-A 字段齐全时不给 unavailableReason',
     `unavailableReason=${String(linux.unavailableReason)}`
@@ -324,9 +317,9 @@ async function main() {
     `cpuPercent=${mac.cpuPercent} reason=${mac.unavailableReason}`
   )
   check(
-    mac.diskTotal === 971350180 * 1024 && mac.loadAverage.length === 0,
-    '①-A 非 Linux：其余能取的字段照常返回（磁盘可用、负载为空数组）',
-    `diskTotal=${mac.diskTotal} load=${JSON.stringify(mac.loadAverage)}`
+    mac.diskTotal === 971350180 * 1024,
+    '①-A 非 Linux：其余能取的字段照常返回（磁盘仍可解析）',
+    `diskTotal=${mac.diskTotal}`
   )
 
   const partial = stats.parseRemoteStats(PARTIAL_OUTPUT)
@@ -369,7 +362,11 @@ async function main() {
   const sessionId = opened.sessionId
   const pooled = () => pool.pool.get(config.connectionId)
 
-  check(pooled() !== undefined && pooled().refs === 1, '② 开终端后引用计数=1', `refs=${pooled().refs}`)
+  check(
+    pooled() !== undefined && pooled().refs === 1,
+    '② 开终端后引用计数=1',
+    `refs=${pooled().refs}`
+  )
 
   // -------------------------------------------------------------------------
   // 验证 ①-B：真实 exec 通道端到端采样
@@ -380,10 +377,9 @@ async function main() {
       live.memoryTotal === EXPECT.memoryTotal &&
       live.memoryUsed === EXPECT.memoryUsed &&
       live.diskTotal === EXPECT.diskTotal &&
-      live.diskUsed === EXPECT.diskUsed &&
-      JSON.stringify(live.loadAverage) === JSON.stringify(EXPECT.loadAverage),
+      live.diskUsed === EXPECT.diskUsed,
     '①-B 真实 exec 通道采样端到端数值正确',
-    `cpu=${live.cpuPercent}% mem=${live.memoryUsed}/${live.memoryTotal} disk=${live.diskUsed}/${live.diskTotal} load=${JSON.stringify(live.loadAverage)}`
+    `cpu=${live.cpuPercent}% mem=${live.memoryUsed}/${live.memoryTotal} disk=${live.diskUsed}/${live.diskTotal}`
   )
   check(
     execCommands.length === 1 && execCommands[0] === stats.STATS_COMMAND,
@@ -533,9 +529,7 @@ async function main() {
     `退出回调：${exits.join(' | ')}`
   )
 
-  const deadClient = await capture(
-    pool.withClient(dropConfig.connectionId, async () => 'never')
-  )
+  const deadClient = await capture(pool.withClient(dropConfig.connectionId, async () => 'never'))
   check(
     deadClient.error !== null && deadClient.error.message === '连接已断开，请重新打开标签',
     '④ 连接不存在时 withClient 报可读中文错误（连接已断开）',
@@ -568,7 +562,9 @@ async function main() {
   pool.dispose()
   await new Promise((resolve) => server.close(resolve))
 
-  console.log(`\n[统计] 采样命令共下发 ${execCommands.length} 次，均为 exec 通道；shell 输入累计 ${shellInput.length} 字节`)
+  console.log(
+    `\n[统计] 采样命令共下发 ${execCommands.length} 次，均为 exec 通道；shell 输入累计 ${shellInput.length} 字节`
+  )
   if (failures.length) {
     console.log(`\n[结果] 失败 ${failures.length} 项，通过 ${passed} 项：${failures.join('；')}`)
     process.exitCode = 1

@@ -1,7 +1,7 @@
 /**
- * 远端服务器资源采样，供底部状态栏展示当前标签所连主机的 CPU / 内存 / 磁盘 / 负载。
+ * 远端服务器资源采样，供底部状态栏展示当前标签所连主机的 CPU / 内存 / 磁盘。
  *
- * 一次 exec 取回 /proc/stat、/proc/meminfo、df、/proc/loadavg 的原始文本，再解析成
+ * 一次 exec 取回 /proc/stat、/proc/meminfo、df 的原始文本，再解析成
  * {@link RemoteStatsVO}。采样全程走独立的 exec 通道，既不复用终端 shell，也不在远端留下任何文件。
  * 解析拆成纯函数 {@link parseRemoteStats}：远端环境差异大（macOS 没有 /proc、容器里没有 df），
  * 只有能注入文本单测，这些缺失分支才验证得到。
@@ -18,8 +18,7 @@ export const STATS_COMMAND =
   'sleep 0.3; ' +
   'cat /proc/stat 2>/dev/null | head -1; ' +
   "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null; " +
-  'df -kP / 2>/dev/null | tail -1; ' +
-  'cat /proc/loadavg 2>/dev/null'
+  'df -kP / 2>/dev/null | tail -1'
 
 /** 拿不到 /proc/stat 时的统一原因（macOS / BSD 等非 Linux 主机，或受限环境） */
 const NON_LINUX_REASON = '当前仅支持 Linux 主机'
@@ -105,27 +104,11 @@ function parseDisk(lines: string[]): Pick<RemoteStatsVO, 'diskUsed' | 'diskTotal
 }
 
 /**
- * 解析 /proc/loadavg 的前三列（1 / 5 / 15 分钟平均负载）。
- * 只认前三列都是数字的行，避免把别的输出误当负载。
- * @param lines 采样输出的全部行
- * @returns 平均负载数组，取不到时为空数组
- */
-function parseLoadAverage(lines: string[]): number[] {
-  for (const line of lines) {
-    const fields = line.trim().split(/\s+/)
-    if (fields.length < 3) continue
-    const values = fields.slice(0, 3).map(Number)
-    if (values.every((value) => Number.isFinite(value))) return values
-  }
-  return []
-}
-
-/**
  * 把一次采样的原始输出解析成状态栏入参。
  * 纯函数：除了取当前时间外不依赖任何外部状态，方便用固定文本单测各分支。
  * 单个字段取不到只置 null 不给原因；完全没有 /proc/stat 时统一给出「当前仅支持 Linux 主机」。
  * @param text 采样命令的完整标准输出
- * @returns 采样结果，取不到的字段为 null，loadAverage 取不到时为空数组
+ * @returns 采样结果，取不到的字段为 null
  */
 export function parseRemoteStats(text: string): RemoteStatsVO {
   const lines = text.split('\n')
@@ -133,8 +116,7 @@ export function parseRemoteStats(text: string): RemoteStatsVO {
     sampledAt: Date.now(),
     cpuPercent: parseCpuPercent(lines),
     ...parseMemory(lines),
-    ...parseDisk(lines),
-    loadAverage: parseLoadAverage(lines)
+    ...parseDisk(lines)
   }
   // 没有 cpu 行说明远端没有 /proc/stat（macOS / BSD 或空响应）：给出唯一原因，其余字段能取多少算多少
   if (!lines.some((line) => /^cpu\s/.test(line))) vo.unavailableReason = NON_LINUX_REASON
@@ -165,7 +147,6 @@ export async function collectRemoteStats(
       memoryTotal: null,
       diskUsed: null,
       diskTotal: null,
-      loadAverage: [],
       unavailableReason: PARSE_FAILED_REASON
     }
   }

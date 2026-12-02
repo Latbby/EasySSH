@@ -32,7 +32,7 @@
  *      CDP Input.dispatchDragEvent 拖拽注入触发同名冲突，「文件已存在」弹窗的取消 / 覆盖 /
  *      备份后上传三条真实点击路径，并对远端内容与「原名.日期」备份命名取证
  *  15. 本轮（task-29）底部服务器状态栏 + 终端末行裁切回归（见 12.19）：
- *     测试服务端补 exec 处理器返回固定 Linux /proc 文本，断言状态栏的 CPU / 内存 / 磁盘 / 负载
+ *     测试服务端补 exec 处理器返回固定 Linux /proc 文本，断言状态栏的 CPU / 内存 / 磁盘
  *     与注入文本一致、按 5 秒轮询刷新、切到 SFTP 或关闭终端后回到「未连接会话」占位、
  *     exec 失败时显示中文化简短提示（不含 Error invoking remote method）且主机名前是红点；
  *     并回归用户最初的抱怨——终端画布高度不得超过 .panes 可用高度，最后一行不得被裁
@@ -473,7 +473,7 @@ function resetExecFixture(next = {}) {
 
 /**
  * 状态栏采样夹具文本 A：与主进程 STATS_COMMAND 的真实输出结构一致
- * （两条 cpu 行 + MemTotal/MemAvailable + df 数据行 + loadavg）。
+ * （两条 cpu 行 + MemTotal/MemAvailable + df 数据行）。
  * 两次 cpu 行的差值刻意取成 total +1000、idle+iowait +833，使用率正好是 16.7%；
  * 内存 16 GiB 总量 - 4 GiB 可用 = 已用 12 GiB；磁盘 100 GiB 总量 / 50 GiB 已用。
  */
@@ -482,21 +482,19 @@ const STATS_TEXT_A = [
   'cpu  200 0 167 1533 100 0 0 0 0 0',
   'MemTotal:       16777216 kB',
   'MemAvailable:    4194304 kB',
-  '/dev/sda1       104857600 52428800  52428800  50% /',
-  '0.52 0.58 0.59 1/234 5678'
+  '/dev/sda1       104857600 52428800  52428800  50% /'
 ].join('\n')
 
 /**
  * 状态栏采样夹具文本 B：与 A 的每一项都不同，用来证明状态栏确实在按轮询重新采样。
- * CPU = 100*(1-575/1000) = 42.5%；内存已用 8 GiB；磁盘已用 75 GiB；负载 1.20/1.10/1.00。
+ * CPU = 100*(1-575/1000) = 42.5%；内存已用 8 GiB；磁盘已用 75 GiB。
  */
 const STATS_TEXT_B = [
   'cpu  100 0 100 700 100 0 0 0 0 0',
   'cpu  200 0 425 1275 100 0 0 0 0 0',
   'MemTotal:       16777216 kB',
   'MemAvailable:    8388608 kB',
-  '/dev/sda1       104857600 78643200  26214400  75% /',
-  '1.20 1.10 1.00 2/345 6789'
+  '/dev/sda1       104857600 78643200  26214400  75% /'
 ].join('\n')
 
 /**
@@ -3169,7 +3167,11 @@ async function main() {
     await pressKeys(['Shift+Z'])
     const upperText = shellReceived().subarray(bytesBeforeUpper).toString('utf8')
     assert(upperText === 'Z', `Shift+大写组合按键送达远端（收到 ${JSON.stringify(upperText)}）`)
-    await waitForCondition(cdp, `window.__e2eUI.screenText().includes('Z')`, '大写 Z 在终端回显中出现')
+    await waitForCondition(
+      cdp,
+      `window.__e2eUI.screenText().includes('Z')`,
+      '大写 Z 在终端回显中出现'
+    )
     // 回显一致性按「行」比对：前一个用例写入的 \n 让光标停在下一行的行中，
     // 回车后光标回到该行行首，大写 Z 覆盖掉一个前导空格，因此该行应形如「Z + 空格 + echo a b」
     const echoRow = await cdp.evaluate(`(() => {
@@ -3364,7 +3366,11 @@ async function main() {
       '同名文件再上传时弹出「文件已存在」（备份用例）'
     )
     await cdp.evaluate(`window.__e2eUI.clickByText('.modal-foot button', '备份后上传')`)
-    await waitForCondition(cdp, `!document.querySelector('.modal-title')`, '点「备份后上传」后弹窗关闭')
+    await waitForCondition(
+      cdp,
+      `!document.querySelector('.modal-title')`,
+      '点「备份后上传」后弹窗关闭'
+    )
     await waitForCondition(
       cdp,
       `(document.querySelector('.sftp-panel:not(.hidden) .sftp-message')?.textContent ?? '').includes('已备份')`,
@@ -3460,7 +3466,11 @@ async function main() {
       '同一批里的新文件照常上传（不受同名文件影响）'
     )
     await cdp.evaluate(`window.__e2eUI.clickByText('.modal-foot button', '取消')`)
-    await waitForCondition(cdp, `!document.querySelector('.modal-title')`, '点「取消」后弹窗关闭（混批）')
+    await waitForCondition(
+      cdp,
+      `!document.querySelector('.modal-title')`,
+      '点「取消」后弹窗关闭（混批）'
+    )
     await waitForCondition(
       cdp,
       `(document.querySelector('.sftp-panel:not(.hidden) .sftp-message')?.textContent ?? '').includes('未处理')`,
@@ -3468,7 +3478,8 @@ async function main() {
     )
     const mixedCancelMessage = await sftpMessage()
     assert(
-      mixedCancelMessage.includes('已上传 1 个') && mixedCancelMessage.includes('1 个同名文件未处理'),
+      mixedCancelMessage.includes('已上传 1 个') &&
+        mixedCancelMessage.includes('1 个同名文件未处理'),
       `提示条写明已上传与未处理数量（${mixedCancelMessage}）`
     )
     assert(
@@ -3563,7 +3574,7 @@ async function main() {
       `占位态不渲染任何服务器字段（现场 ${JSON.stringify(barIdle.itemTexts)}）`
     )
 
-    // 12.19b 打开终端后状态栏出现，CPU / 内存 / 磁盘 / 负载与注入的 /proc 文本逐项一致
+    // 12.19b 打开终端后状态栏出现，CPU / 内存 / 磁盘与注入的 /proc 文本逐项一致
     resetExecFixture({ outputs: [STATS_TEXT_A, STATS_TEXT_B] })
     await cdp.evaluate(`window.__e2eUI.activateLastTerminalTab()`)
     await waitForCondition(
@@ -3601,10 +3612,6 @@ async function main() {
     assert(
       /^磁盘 50\.0 GB \/ 100 GB\s*50%$/.test(itemOf(barA, '磁盘')),
       `磁盘与注入的 df -kP / 一致：期望已用 50 GiB / 共 100 GiB（50%），实际 ${JSON.stringify(itemOf(barA, '磁盘'))}`
-    )
-    assert(
-      /^负载 0\.52 0\.58 0\.59$/.test(itemOf(barA, '负载')),
-      `平均负载与注入的 /proc/loadavg 一致：期望 0.52 0.58 0.59，实际 ${JSON.stringify(itemOf(barA, '负载'))}`
     )
     assert(
       barA.note.includes('每 5 秒刷新'),
@@ -3646,9 +3653,8 @@ async function main() {
     )
     assert(
       /^内存 8\.0 GB \/ 16\.0 GB\s*50%$/.test(itemOf(barB, '内存')) &&
-        /^磁盘 75\.0 GB \/ 100 GB\s*75%$/.test(itemOf(barB, '磁盘')) &&
-        /^负载 1\.20 1\.10 1\.00$/.test(itemOf(barB, '负载')),
-      `刷新后内存 / 磁盘 / 负载同步变化（内存 ${JSON.stringify(itemOf(barB, '内存'))}，磁盘 ${JSON.stringify(itemOf(barB, '磁盘'))}，负载 ${JSON.stringify(itemOf(barB, '负载'))}）`
+        /^磁盘 75\.0 GB \/ 100 GB\s*75%$/.test(itemOf(barB, '磁盘')),
+      `刷新后内存 / 磁盘同步变化（内存 ${JSON.stringify(itemOf(barB, '内存'))}，磁盘 ${JSON.stringify(itemOf(barB, '磁盘'))}）`
     )
 
     // 12.19d 关闭终端标签后回到占位：先只留一个终端标签，再把它关掉（此时只剩 SFTP 标签）
