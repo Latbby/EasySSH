@@ -9,6 +9,7 @@ import type { HostKeyChangeVO } from '@shared/errors'
 import ConnectionList from './components/ConnectionList'
 import ConnectionForm from './components/ConnectionForm'
 import WorkspaceTabs from './components/WorkspaceTabs'
+import StatusBar from './components/StatusBar'
 import Toast from './components/Toast'
 import HostKeyDialog from './components/HostKeyDialog'
 import SessionRestoreBar from './components/SessionRestoreBar'
@@ -235,6 +236,23 @@ function App(): React.JSX.Element {
     const active = session.tabs.find((tab) => tab.id === session.activeId)
     document.title = active ? `${active.title} · EasySSH` : 'EasySSH'
   }, [session.tabs, session.activeId])
+
+  /** 当前激活的终端标签：状态栏只对终端会话有意义（SFTP 面板没有对应 shell） */
+  const activeTerminal = session.tabs.find(
+    (tab): tab is TerminalTab => tab.id === session.activeId && tab.kind === 'terminal'
+  )
+
+  /** 状态栏悬停提示里的连接详情，例如 deploy@10.0.0.11:22 */
+  const activeTerminalDetail = (() => {
+    const connectionId = activeTerminal?.source.connectionId
+    const inline = activeTerminal?.source.inline
+    if (connectionId) {
+      const vo = connections.find((item) => item.id === connectionId)
+      if (vo) return `${vo.username}@${vo.host}:${vo.port}`
+    }
+    if (inline) return `${inline.username}@${inline.host}:${inline.port}`
+    return activeTerminal?.title
+  })()
 
   /**
    * 注册终端写入函数，并回放注册前缓冲的输出。
@@ -677,6 +695,15 @@ function App(): React.JSX.Element {
           unregisterWriter={unregisterWriter}
         />
       </main>
+
+      {/* 底部状态栏：只有当前标签是终端会话时才显示服务器状态 */}
+      <StatusBar
+        // 换会话时重挂载，采样状态（数字/错误）随之重置，避免上一台机器的数据残留
+        key={activeTerminal?.id ?? 'no-session'}
+        sessionId={activeTerminal?.id ?? null}
+        title={activeTerminal?.title}
+        detail={activeTerminalDetail}
+      />
 
       {editor && (
         <ConnectionForm

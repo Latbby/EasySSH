@@ -39,6 +39,9 @@ interface Session {
 /** 连接池的底层连接断开事件名，终端与 SFTP 各自监听并回收自己的通道 */
 export const POOL_CLOSED = 'closed'
 
+/** exec 通道的默认超时毫秒数：采样这类后台轮询宁可快速失败，也不能把状态栏一直挂住 */
+const DEFAULT_EXEC_TIMEOUT_MS = 4000
+
 /** 已知主机指纹表，key 为 host:port，全部连接共用一份 */
 let knownHosts: Record<string, string> | null = null
 
@@ -244,6 +247,28 @@ export class SshConnectionPool extends EventEmitter {
     this.pool.forEach((pooled) => pooled.client.end())
     this.pool.clear()
   }
+
+  /**
+   * 在已建立的连接上执行一段逻辑，执行期间占用一次引用计数，结束后必定释放。
+   * 供采样这类旁路操作用：它们不新开常驻通道，但必须让连接在整个操作期间保持可用，
+   * 否则与终端 / SFTP 并发时会被对方的 release 提前关掉连接。
+   * 引用计数的加减必须成对：只加不减会让连接永远不断开，只减不加则会误关别人正在用的连接。
+   * @param connectionId 底层连接复用键
+   * @param run 在连接上执行的逻辑，入参为已就绪的 ssh2 客户端
+   * @returns run 的返回值
+   */
+  async withClient<T>(connectionId: string, run: (client: Client) => Promise<T>): Promise<T> {
+    const pooled = this.pool.get(connectionId)
+    if (!pooled) throw new Error('连接已断开，请重新打开标签')
+    // 与 acquire 保持一致：使用期间占住一次引用，避免并发释放时把连接提前关掉
+    pooled.refs += 1
+    try {
+      return await run(pooled.client)
+    } finally {
+      // 成功失败都要释放：run 抛错时漏掉这一步，引用计数只增不减，连接将永远不会断开
+      this.release(connectionId)
+    }
+  }
 }
 
 /**
@@ -309,6 +334,109 @@ export class SshSessionManager {
     stream.on('close', () => this.close(sessionId, '会话已关闭'))
 
     return { sessionId, title: config.title }
+  }
+
+  /**
+   * 在会话所属的底层连接上执行一条命令，取回标准输出。
+   * 走独立的 exec 通道，不经过终端的 shell，因此采样命令既不会出现在用户终端里，也不会污染命令历史。
+   * @param sessionId 会话 id
+   * @param command 远端命令
+   * @param timeoutMs 超时毫秒数，默认 4 秒；超时会关闭该 exec 通道并抛错，避免调用方一直等待
+   * @returns 标准输出文本
+   */
+  async exec(
+    sessionId: string,
+    command: string,
+    timeoutMs = DEFAULT_EXEC_TIMEOUT_MS
+  ): Promise<string> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('会话已关闭，请重新打开标签')
+    return this.pool.withClient(session.connectionId, (client) =>
+      this.execOnClient(client, command, timeoutMs)
+    )
+  }
+
+  /**
+   * 在底层连接上打开 exec 通道执行命令并收集标准输出。
+   * 退出码非 0 时只要有标准输出就照常返回：采样命令普遍用 `2>/dev/null` 容错，
+   * 「文件不存在」带来的非 0 退出码并不代表本次采集失败；完全没有输出才报错并附上 stderr 摘要。
+   * @param client 已就绪的底层连接
+   * @param command 远端命令
+   * @param timeoutMs 超时毫秒数
+   * @returns 标准输出文本
+   */
+  private execOnClient(client: Client, command: string, timeoutMs: number): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      let channel: ClientChannel | null = null
+      let stdout = ''
+      let stderr = ''
+      // close 事件的类型定义不带参数，退出码只能从 exit 事件取
+      let exitCode: number | null = null
+      let settled = false
+
+      /** 超时兜底：到点仍未结束就关掉通道并报错，避免调用方永久等待 */
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        // 超时后主动关闭通道，把远端可能仍在跑的命令打住，避免连接上堆积半开的通道
+        try {
+          channel?.close()
+        } catch {
+          // 通道可能已由远端关闭，忽略
+        }
+        reject(new Error(`远端命令执行超时（${timeoutMs} 毫秒）`))
+      }, timeoutMs)
+
+      /** 按结果结算 Promise，先清掉超时定时器，保证只结算一次 */
+      const finish = (err: Error | null, output: string): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) reject(err)
+        else resolve(output)
+      }
+
+      client.exec(command, (err, stream) => {
+        if (err) {
+          finish(toReadableError(err, '执行远端命令'), '')
+          return
+        }
+        channel = stream
+        // 定时器与回调可能交错：超时已经结算过，就立刻关掉这条刚拿到的通道
+        if (settled) {
+          try {
+            stream.close()
+          } catch {
+            // 通道可能已经关闭，忽略
+          }
+          return
+        }
+        stream.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8')
+        })
+        stream.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8')
+        })
+        stream.on('exit', (code: number) => {
+          exitCode = code
+        })
+        stream.on('close', () => {
+          // 有 stdout 就说明拿到了可用数据，退出码非 0 只是远端缺文件导致的，照常返回
+          if (stdout.trim()) {
+            finish(null, stdout)
+            return
+          }
+          // 完全没有输出：把退出码与 stderr 摘要带出去，便于判断是命令不存在还是连接被限制
+          const detail = stderr.trim()
+          finish(
+            new Error(
+              `远端命令没有输出（退出码 ${exitCode ?? '未知'}${detail ? `：${detail}` : ''}）`
+            ),
+            ''
+          )
+        })
+      })
+    })
   }
 
   /**

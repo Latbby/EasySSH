@@ -73,6 +73,10 @@ const api: SshClientApi = {
     save: (snapshot) => ipcRenderer.invoke(IPC.sessionSave, snapshot),
     load: () => ipcRenderer.invoke(IPC.sessionLoad),
     clear: () => ipcRenderer.invoke(IPC.sessionClear)
+  },
+  stats: {
+    // 底部状态栏按需采样，渲染进程决定频率（窗口隐藏时会自己停下）
+    remote: (sessionId) => ipcRenderer.invoke(IPC.statRemote, sessionId)
   }
 }
 

@@ -140,6 +140,29 @@ export interface SftpBackupVO {
   name: string
 }
 
+/**
+ * 远端服务器资源采样出参，供底部状态栏展示。
+ * 取不到的字段一律为 null（例如非 Linux 主机没有 /proc/stat），界面按"不可用"处理。
+ */
+export interface RemoteStatsVO {
+  /** 采样完成时间（毫秒时间戳） */
+  sampledAt: number
+  /** CPU 使用率百分比 0-100 */
+  cpuPercent: number | null
+  /** 已用内存字节数 */
+  memoryUsed: number | null
+  /** 总内存字节数 */
+  memoryTotal: number | null
+  /** 根分区已用字节数 */
+  diskUsed: number | null
+  /** 根分区总字节数 */
+  diskTotal: number | null
+  /** 1 / 5 / 15 分钟平均负载，取不到时为空数组 */
+  loadAverage: number[]
+  /** 为什么没有完整数据，一句话中文说明；正常时为空 */
+  unavailableReason?: string
+}
+
 /** 上传结果出参：已上传文件、等待确认的同名文件、以及产生的备份 */
 export interface SftpUploadResultVO {
   /** 上传成功的远程文件绝对路径 */
@@ -237,6 +260,8 @@ export const IPC = {
   sftpTransfer: 'sftp:transfer',
   sftpEdit: 'sftp:edit',
   sftpEditEvent: 'sftp:edit-event',
+  /** 远端服务器资源采样（底部状态栏用） */
+  statRemote: 'stat:remote',
   sessionSave: 'session:save',
   sessionLoad: 'session:load',
   sessionClear: 'session:clear'
@@ -346,5 +371,14 @@ export interface SshClientApi {
     load(): Promise<SessionSnapshotVO | null>
     /** 清除快照（用户选择忽略时调用） */
     clear(): Promise<void>
+  }
+  /** 远端服务器资源采样，供底部状态栏展示（复用该会话已建立的连接，不新建握手） */
+  stats: {
+    /**
+     * 采样指定终端会话所在服务器的 CPU / 内存 / 磁盘 / 负载。
+     * @param sessionId 终端会话 id
+     * @returns 采样结果；连接已断开时抛错
+     */
+    remote(sessionId: string): Promise<RemoteStatsVO>
   }
 }

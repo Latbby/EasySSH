@@ -16,6 +16,7 @@ import {
   type SftpConflictAction,
   type SftpUploadPathsDTO,
   type SftpUploadResultVO,
+  type RemoteStatsVO,
   type EditSessionVO
 } from '@shared/types'
 import {
@@ -40,6 +41,7 @@ import {
 import { SftpManager } from './sftp'
 import { editRemoteFile, closeEditSessions } from './edit'
 import { clearSession, loadSession, saveSession } from './session'
+import { collectRemoteStats } from './stats'
 
 /** 打开终端或 SFTP 的公共入参：已保存连接与临时连接二选一 */
 type OpenTargetDTO = Pick<OpenTerminalDTO, 'connectionId' | 'inline'>
@@ -238,6 +240,10 @@ export function registerIpcHandlers(): IpcHandle {
   )
   ipcMain.handle(IPC.sessionLoad, (): SessionSnapshotVO | null => loadSession())
   ipcMain.handle(IPC.sessionClear, (): void => clearSession())
+  // 底部状态栏按需采样：复用该会话已建立的连接跑一次 exec，不新建握手
+  ipcMain.handle(IPC.statRemote, (_event, sessionId: string): Promise<RemoteStatsVO> =>
+    collectRemoteStats(terminal, sessionId)
+  )
 
   return {
     dispose: () => {
